@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.10)
 project(imageRectification)
 
 # find opencv
-set(OpenCV_DIR "C:/libs/install/opencv/")
+set(OpenCV_DIR "C:/OpenCV/")
 find_package(OpenCV REQUIRED)
 
 # check opencv version
@@ -28,7 +28,11 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
 endif()
 
 # the files to compile
-add_executable(imageRectification src/main.cpp src/HomographyHandler.hpp src/HomographyHandler.cpp src/SurfGenerator.hpp src/SurfGenerator.cpp src/PointCorrespondanceLoader.hpp src/PointCorrespondanceLoader.cpp src/LevenbergMarquardt.cpp src/LevenbergMarquardt.hpp src/MultiRectification.cpp src/MultiRectification.hpp)
+file(GLOB SRC_FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp"
+)
+add_executable(imageRectification ${SRC_FILES})
 
 # dependecy
 include_directories(${JPEG_INCLUDE_DIRS})

@@ -39,7 +39,10 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
   // start the iterative process
   for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
     {
-      std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
+      if (iter % 1000 == 0)
+      {
+        std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
+      }
       // compute the jacobian
       levenbergMarquardtJacobian_A(a,J);
 
