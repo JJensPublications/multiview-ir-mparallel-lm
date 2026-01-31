@@ -1,8 +1,9 @@
 # Code
-This code performs image rectification for 2 or more aligned cameras.
+This code performs image rectification for 2 or more aligned cameras.  
+It is based on Vincent Nozick's work (see Reference) but modified to not only rectify vertically but also horizontally.  
+The goal for this repository is, to add CUDA support to the Levenberg-Marquardt implementation as well as improve performance under Windows.
 
 # Reference
-If you perform any academic work with this program, please make a reference to the following paper in your publication:
 @Article{nozick_AT_2013,
 	author = "Vincent Nozick",
 	title = "Camera array image rectification and calibration for stereoscopic and autostereoscopic displays",
@@ -21,22 +22,8 @@ To run this program, you will need:
 * cmake
 * OpenCV 3.0
 * Eigen 3.0
+* Soon: CUDA
 make sure to install them before to try the code.
 
-# Usage for the example
-## Linux and Macos
-- cd multipleViewRectification
-- mkdir build
-- cd build
-- cmake ..
-- make
-- ./bin/multipleRectification
-
-## Windows
-- use an IDE that uses cmake (or tell me how you managed it :)
-
-# Input data
-To use this program with you own data, you have to first extract point correspondences between your images and store them in homogeneous coordinates, like in the example.
-
-# Help
-If you need help, please contact me: Vincent Nozick (vincent.nozick@univ-eiffel.fr)
+# Instructions
+Will follow
