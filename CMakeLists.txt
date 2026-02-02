@@ -30,6 +30,7 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
 endif()
 
 add_compile_definitions(PLATFORM_WINDOWS)
+add_compile_definitions(FMT_UNICODE=0)
 # CUDA
 if(CMAKE_CUDA_COMPILER)
     message(STATUS "CUDA compiler: ${CMAKE_CUDA_COMPILER}")
