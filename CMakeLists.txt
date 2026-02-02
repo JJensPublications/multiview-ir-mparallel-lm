@@ -29,7 +29,6 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W4 /std:c++17")
 endif()
 
-
 add_compile_definitions(PLATFORM_WINDOWS)
 # CUDA
 if(CMAKE_CUDA_COMPILER)
@@ -72,6 +71,7 @@ target_include_directories(imageRectification PRIVATE
 # Add include dirs
 include_directories(
     ${PROJECT_SOURCE_DIR}/common
+    ${PROJECT_SOURCE_DIR}/external/include
 )
 
  target_compile_definitions(imageRectification PRIVATE

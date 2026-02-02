@@ -12,6 +12,8 @@
 #include <omp.h>
 
 #include "etc/suppress_warnings_push.h"
+#define FMT_HEADER_ONLY
+#include <fmt/format.h>
 #include "etc/suppress_warnings_pop.h"
 
 #include "timer.h"
@@ -27,7 +29,7 @@ struct LOG
     template <typename... Args>
     static void MESSAGE(const std::string &format, Args &&...args)
     {
-        const std::string formatted = "";//fmt::format(format, std::forward<Args>(args)...);
+        const std::string formatted = fmt::format(format, std::forward<Args>(args)...);
         std::cout << formatted << std::endl;
         if (LogFile.is_open())
             LogFile << formatted << std::endl;
@@ -36,7 +38,7 @@ struct LOG
     template <typename... Args>
     static void ERROR(const std::string &format, Args &&...args)
     {
-        const std::string formatted = //fmt::format(format, std::forward<Args>(args)...);
+        const std::string formatted = fmt::format(format, std::forward<Args>(args)...);
         std::cerr << formatted << std::endl;
         if (LogFile.is_open())
             LogFile << "ERROR:" <<  formatted << std::endl;
