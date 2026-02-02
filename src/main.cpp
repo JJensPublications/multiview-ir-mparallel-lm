@@ -15,12 +15,21 @@
 #include "HomographyHandler.hpp"
 #include "SurfGenerator.hpp"
 
+#include "utils.h"
+#include "ParallelLM.h"
+
 const bool verboseLM = true;
 
 namespace fs = std::filesystem;
 
 int main(int argc, char ** argv)
 {
+    LOG::InitializeLogFile();
+    CUDA::Initialize();
+
+    ParallelLM parallelLM;
+    parallelLM.test();
+
     HomographyHandler homographyHandler;
     std::string inputPath = "../input/";
     std::string outputPath = "./";

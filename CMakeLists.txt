@@ -1,7 +1,9 @@
-cmake_minimum_required(VERSION 3.10)
-
+cmake_minimum_required(VERSION 3.18)
 # give a name to the project
-project(imageRectification)
+project(imageRectification LANGUAGES CXX CUDA) 
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CUDA_STANDARD 17)
 
 # find opencv
 set(OpenCV_DIR "C:/OpenCV/")
@@ -27,12 +29,38 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W4 /std:c++17")
 endif()
 
+
+add_compile_definitions(PLATFORM_WINDOWS)
+# CUDA
+if(CMAKE_CUDA_COMPILER)
+    message(STATUS "CUDA compiler: ${CMAKE_CUDA_COMPILER}")
+    message(STATUS "CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
+
+    # Example flags
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler -Wall")
+endif()
+
+# Further optimization
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
+check_cxx_compiler_flag("-mfma" COMPILER_SUPPORTS_FMA)
+
 # the files to compile
 file(GLOB SRC_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu"
 )
-add_executable(imageRectification ${SRC_FILES})
+
+# Collect all .cpp and .cu files in common
+file(GLOB COMMON_CPP ${PROJECT_SOURCE_DIR}/common/*.cpp)
+file(GLOB COMMON_CU ${PROJECT_SOURCE_DIR}/common/*.cu)
+
+# Make available to children
+set(COMMON_CPP "${COMMON_CPP}" CACHE INTERNAL "Common cpp files")
+set(COMMON_CU "${COMMON_CU}" CACHE INTERNAL "Common cu files")
+add_executable(imageRectification ${SRC_FILES} ${COMMON_CPP} ${COMMON_CU})
 
 # dependecy
 include_directories(${JPEG_INCLUDE_DIRS})
@@ -41,9 +69,16 @@ target_include_directories(imageRectification PRIVATE
     "C:/Program Files (x86)/Eigen3/include/eigen3"
 )
 
+# Add include dirs
+include_directories(
+    ${PROJECT_SOURCE_DIR}/common
+)
+
+ target_compile_definitions(imageRectification PRIVATE
+    $<$<CONFIG:Debug>:BUILD_DEBUG>
+    $<$<CONFIG:Release>:BUILD_RELEASE>
+)
+
 # specify the dependencies  // important for make install
+target_link_libraries(imageRectification cuda cudart)
 target_link_libraries(imageRectification ${OpenCV_LIBS})
-
-
-
-
