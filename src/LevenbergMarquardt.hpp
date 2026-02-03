@@ -61,6 +61,7 @@ protected :
   ///////////////////////////////////////////////////////////////////////
   /// statistic data: number of iterations 
   unsigned int statisticNbIterations;
+  unsigned int statisticsNbInnerIterations;
 
   ///////////////////////////////////////////////////////////////////////
   /// statistic data: number of Jacobian computation

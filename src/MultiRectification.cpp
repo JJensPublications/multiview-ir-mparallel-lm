@@ -5,6 +5,8 @@
 #include <cassert>
 #include <cstdlib>
 
+#include "ParallelLM.h"
+
 ///////////////////////////////////////////////////////////////////////
 MultiRectification::MultiRectification(const std::vector<Eigen::MatrixXd> &PointCorresp,
                                        const std::vector<std::pair<uint32_t, uint32_t>> &imageSizes,
@@ -220,7 +222,9 @@ int MultiRectification::minimize(std::vector<Eigen::Matrix3d> &H, std::vector<Ei
   X.fill(0.0);
 
   // minimization process
-  bool restult = LevenbergMarquardt::minimize(x,X,nbMaxIteration,statVerbose);
+  //bool result = LevenbergMarquardt::minimize(x,X,nbMaxIteration,statVerbose);
+  ParallelLM parallelLM(correspondences, imageWidth, imageHeight, referenceImage);
+  bool result = parallelLM.minimize(x,X[0],nbMaxIteration,statVerbose);
 
   // get back the homographies
   if(H.size() != nbImages){
@@ -238,7 +242,7 @@ int MultiRectification::minimize(std::vector<Eigen::Matrix3d> &H, std::vector<Ei
 
   //std::cout << "result: \n" << x <<  std::endl;
 
-  return restult;
+  return result;
 }
 
 

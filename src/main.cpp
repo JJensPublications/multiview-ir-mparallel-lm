@@ -27,9 +27,6 @@ int main(int argc, char ** argv)
     LOG::InitializeLogFile();
     CUDA::Initialize();
 
-    ParallelLM parallelLM;
-    parallelLM.test();
-
     HomographyHandler homographyHandler;
     std::string inputPath = "../input/";
     std::string outputPath = "./";

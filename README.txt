@@ -20,7 +20,7 @@ The goal for this repository is, to add CUDA support to the Levenberg-Marquardt 
 # Dependencies
 To run this program, you will need:
 * cmake
-* OpenCV 3.0+ (with contrib modules)
+* OpenCV 3.0+ (with contrib modules and nonfree)
 * Eigen 3.0+
 * Soon: CUDA
 make sure to install them before to try the code.  
