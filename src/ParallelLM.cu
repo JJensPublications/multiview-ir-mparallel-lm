@@ -30,17 +30,46 @@ ParallelLM::ParallelLM( const std::vector<Eigen::MatrixXd> &PointCorresp,
                             nbImages(correspondences.size()){}
 
 #pragma region Kernels
-/*__device__
-void error_kernel(const double* x, const double* correspondences, int nbImages, int numCorr, double lamda, double *error_per_corr)
+__global__
+void errorSum_kernel(std::vector<double>* x_data, std::vector<double>* y_data, double* xSums, double* ySums, int nbImgs, int sharedMemStep)
 {
     // TODO1 implement
+    extern __shared__ double shared_mem[];
+    double* input_x = (double*)shared_mem;
+    double* input_y = (double*)&shared_mem[sharedMemStep];
+
+    unsigned int startImgSegment = 2 * blockDim.x * blockIdx.x;
+    unsigned int startImg = startImgSegment + threadIdx.x;
+    unsigned int correspondence = blockIdx.y * blockDim.y + threadIdx.y;
+    unsigned int cursor = threadIdx.x;
+
+    // BoundsCheck
+    if(startImg + blockDim.x > nbImgs) // >= special case -> ungerade
+    {
+        input_x[cursor] = x_data->at(startImg) + x_data->at(startImg + blockDim.x);
+        input_y[cursor] = y_data->at(startImg) + y_data->at(startImg + blockDim.x);
+        __syncthreads();
+
+        for (unsigned int stride = blockDim.x/2; stride >= 1; stride /= 2) {
+            if (cursor < stride) {
+                input_x[cursor] += input_x[cursor + stride];
+                input_y[cursor] += input_y[cursor + stride];
+            }
+            __syncthreads();
+        }
+        if(cursor == 0) {
+            xSums[correspondence] += input_x[0];
+            ySums[correspondence] += input_y[0];
+            __threadfence(); // TODO needed?
+        }
+    }
 }
 
-__device__
+__global__
 void jacobian_kernel(double* uData, double* J, const int uSize, const int goalSize)
 {
     // TODO3 implement
-}*/
+}
 
 #pragma endregion
 
@@ -69,6 +98,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         average += N(i,i);
     double lambda = 1.0e-3 * average/(double)N.rows();
 
+    double newError;
     for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
     {
         if (iter % 1000 == 0)
@@ -81,19 +111,16 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         if (iter > 0) {
             computeJacobi(params, jacobi);
             computeHomographies(params,homographies);
-            epsilon = goal - error(homographies, correspondences, nbImages);
+            rawError = error(homographies, correspondences, nbImages);
         }
-        else
-        {
-            epsilon = goal - rawError;
-        }
+        epsilon = goal - rawError;
 
         // iteration to update lambda if not adapted
         unsigned int counter = 0;
         bool accepted = false; // true if an iteration makes improvement
         do{
             // find delta
-            // TODO parallel solver (also: this is inefficient as hell as we compute jtranspose*j twice here, and another time earlier. what.)
+            // TODO4 parallel solver (also: this is inefficient as hell as we compute jtranspose*j twice here, and another time earlier. what.)
             Eigen::VectorXd delta(params.size());
             Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
             Id.setIdentity();
@@ -105,7 +132,8 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             // compute new error vector
             std::vector<Eigen::Matrix3d> newHomographies(nbImages);
             computeHomographies(newParams,newHomographies);
-            double epsilon2 = goal-error(newHomographies, correspondences, nbImages);
+            newError = error(newHomographies, correspondences, nbImages);
+            double epsilon2 = goal-newError;
 
             // compare error
             if(epsilon2 * epsilon2 < epsilon * epsilon) // if better
@@ -123,12 +151,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             // counter
             ++counter;
             if(counter > 100){
-                // TODO stats.
-                log_msg("No more!");
-                log_msg("IterNum: {}", statisticNbIterations);
-                log_msg("InnerIter: {}", statisticsNbInnerIterations);
-                log_msg("JacobNum: {}", statisticNbJacobianComputations);
-                //if(verbose) std::cout << statistics("true",initialError,(error(a)-X));
+                if(verbose) std::cout << statistics("true", initialError, (rawError-goal));
                 return 1;
             }
             ++statisticsNbInnerIterations;
@@ -138,44 +161,105 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         ++statisticNbIterations;
     }
 
-    // TODO other stats?
-    log_msg("IterNum: {}", statisticNbIterations);
-    log_msg("InnerIter: {}", statisticsNbInnerIterations);
-    log_msg("JacobNum: {}", statisticNbJacobianComputations);
+    if(verbose) std::cout << statistics("false", initialError, (newError-goal));
 
     return 1;
 }
 
 double ParallelLM::error(std::vector<Eigen::Matrix3d> homographies, std::vector<Eigen::MatrixXd> correspondences, int nbImages)
 {
-    // TODO1 implement parallel
+    // Prepare data (some of this might change)
+    std::vector<double> h_homographies;
+    for(const auto& H : homographies) {
+        for(int i=0; i<9; ++i) h_homographies.push_back(H.data()[i]); 
+    }
+    int nbPoints = correspondences[0].rows();
+    std::vector<double> x_points, y_points;
+    std::vector<double> *x_points_in, *y_points_in;
+    // TODO better?
+    for(int i=0; i<nbPoints; ++i) {
+        for(const auto& img : correspondences) {
+            x_points.push_back(img(i, 0)); // x
+            y_points.push_back(img(i, 1)); // y
+        }
+    }
+    int dataSize = x_points.size() * sizeof(double);
+
+    std::vector<double> xSums, ySums;
+    double* devXSums,* devYSums;
+    // Memory
+    GPU_ERRCHK(cudaMalloc(&devXSums, nbPoints * sizeof(double)));
+    GPU_ERRCHK(cudaMalloc(&devYSums, nbPoints * sizeof(double)));
+    GPU_ERRCHK(cudaMalloc(&x_points_in, dataSize));
+    GPU_ERRCHK(cudaMalloc(&y_points_in, dataSize));
+    GPU_ERRCHK(cudaMemcpy(x_points_in, x_points.data(),
+           dataSize,
+           cudaMemcpyHostToDevice));
+    GPU_ERRCHK(cudaMemcpy(y_points_in, y_points.data(),
+           dataSize,
+           cudaMemcpyHostToDevice));
+
+    
+    int blockX = nbImages/2;
+    int blockY = nbPoints;
+    int gridX = 1;
+    int gridY = 1;
+    if (nbImages/2 > 32) {
+        blockX = 32;
+        gridX = ceil((nbImages/2)/32);
+    }
+    if (nbPoints > 32) {
+        blockY = 32;
+        gridY = ceil(nbPoints/32);
+    }
+    dim3 dimGrid(gridX, gridY);
+    dim3 dimBlock(blockX, blockY, 1);
+    unsigned int sharedMemSize = blockX * sizeof(double) * 2;
+
+    errorSum_kernel<<<dimGrid, dimBlock, sharedMemSize>>>(x_points_in, y_points_in, devXSums, devYSums, nbImages, sharedMemSize/2);
+
+    GPU_ERRCHK(cudaMemcpy(&xSums, devXSums, sizeof(double), cudaMemcpyDeviceToHost));
+    GPU_ERRCHK(cudaMemcpy(&ySums, devYSums, sizeof(double), cudaMemcpyDeviceToHost));
+    GPU_ERRCHK( cudaPeekAtLastError() );
+    GPU_ERRCHK( cudaDeviceSynchronize() );
+    cudaFree(devXSums);
+    cudaFree(devYSums);
+
+    double error;
+    errorDiffSumAvg_kernel<<<>>>
+    GPU_ERRCHK( cudaPeekAtLastError() );
+    GPU_ERRCHK( cudaDeviceSynchronize() );
+    cudaFree(x_points_in);
+    cudaFree(y_points_in);
+
+    return error;
+
     double error = 0;
     Eigen::Vector3d pt;
     double lambda = 0.01;
     for(unsigned int i=0; i<correspondences[0].rows(); ++i){
-        // modified to do x and y transform
-        // compute the average value of transformed y
         double y_avg = 0.0;
         double x_avg = 0.0;
         for(unsigned int j=0; j<nbImages; j++){
-        Eigen::Vector3d tmp = correspondences[j].row(i).transpose();
-        Eigen::Vector3d pt = homographies[j] * tmp;
-        pt /= pt(2);
-        x_avg += pt(0);
-        y_avg += pt(1);
+            Eigen::Vector3d tmp = correspondences[j].row(i).transpose();
+            Eigen::Vector3d pt = homographies[j] * tmp;
+            pt /= pt(2);
+            x_avg += pt(0);
+            y_avg += pt(1);
         }
     
         x_avg /= (double)nbImages;
         y_avg /= (double)nbImages;
 
-        // error = sum of the y-difference with the y-average
-        for(unsigned int j=0; j<nbImages; j++){
-        Eigen::Vector3d tmp = correspondences[j].row(i).transpose();
-        Eigen::Vector3d pt = homographies[j] * tmp;
-        pt /= pt(2);
-        double dx = x_avg - pt(0);
-        double dy = y_avg - pt(1);
-        error += lambda * dx * dx + dy * dy;
+        // error = sum of the difference with the average
+        for(unsigned int j=0; j<nbImages; j++)
+        {
+            Eigen::Vector3d tmp = correspondences[j].row(i).transpose();
+            Eigen::Vector3d pt = homographies[j] * tmp;
+            pt /= pt(2);
+            double dx = x_avg - pt(0);
+            double dy = y_avg - pt(1);
+            error += lambda * dx * dx + dy * dy;
         }
     }
     return error;
@@ -321,6 +405,20 @@ void ParallelLM::readData(const Eigen::VectorXd &x,
 }
 #pragma endregion
 
+#pragma region Stats
+std::string ParallelLM::statistics(const std::string &convergence, const double &initErr, const double &finalErr)const
+{
+  std::ostringstream stat;
+  stat << "    convergence reached  : " << convergence << std::endl
+       << "    iterations           : " << statisticNbIterations << std::endl
+       << "    inner iterations     : " << statisticsNbInnerIterations << std::endl
+       << "    jacobian computation : " << statisticNbJacobianComputations << std::endl
+       << "    initial error        : " << initErr << std::endl
+       << "    final error          : " << finalErr << std::endl;
+ 
+  return stat.str();
+}
+#pragma endregion
 
 // Not doing this right now.
 #pragma region Dynamic

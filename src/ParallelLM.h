@@ -39,7 +39,7 @@ protected:
                 std::vector<double> &alpha) const;
 
     // Printing stats. Need to check if this is needed here or on device
-    std::string statistics(const std::string &convergence, const Eigen::VectorXd &initErr, const Eigen::VectorXd &finalErr)const;
+    std::string statistics(const std::string &convergence, const double &initErr, const double &finalErr)const;
     void errorStat(const Eigen::VectorXd &vecError, const Eigen::VectorXd &targetError) const; 
 
     // We do NOT need:
