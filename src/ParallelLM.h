@@ -7,14 +7,26 @@
 #include <Eigen/Dense>
 
 struct GpuOptimizationData {
-    const std::vector<Eigen::MatrixXd> stored_correspondences;
     double *d_pointsX = nullptr;
     double *d_pointsY = nullptr;
+
     double *d_partialErrors = nullptr;
+
+    double* d_params = nullptr;        // Current parameter vector
+    double* d_Hessian = nullptr;      // The P x P matrix (J^T * J)
+    double* d_Gradient = nullptr;      // The P x 1 vector (J^T * epsilon)
+
+    double* d_heights = nullptr;
+    double* d_widths = nullptr;
+
     int nbPoints = 0;
     int nbImages = 0;
+    int nbParams = 0;
 
     void uploadCorrespondences(const std::vector<Eigen::MatrixXd>& correspondences);
+    void uploadMetadata(const Eigen::VectorXd& widths, const Eigen::VectorXd& heights);
+    void initSolverMemory(int pCount);
+    void updateParams(const Eigen::VectorXd& h_params);
 
     ~GpuOptimizationData();
 };
@@ -38,6 +50,7 @@ public:
 
 protected:
     double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies);
+    void computeNormalEquations(const Eigen::VectorXd &params, Eigen::MatrixXd &H, Eigen::VectorXd &g, GpuOptimizationData gpuData);
     void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
 
 

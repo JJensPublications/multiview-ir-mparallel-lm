@@ -55,13 +55,35 @@ void GpuOptimizationData::uploadCorrespondences(const std::vector<Eigen::MatrixX
     cudaMemcpy(d_pointsY, h_y.data(), totalElements * sizeof(double), cudaMemcpyHostToDevice);
 }
 
+void GpuOptimizationData::uploadMetadata(const Eigen::VectorXd& widths, const Eigen::VectorXd& heights) {
+    cudaMalloc(&d_widths, widths.size() * sizeof(double));
+    cudaMalloc(&d_heights, heights.size() * sizeof(double));
+    cudaMemcpy(d_widths, widths.data(), widths.size() * sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_heights, heights.data(), heights.size() * sizeof(double), cudaMemcpyHostToDevice);
+}
+
+void GpuOptimizationData::initSolverMemory(int pCount) {
+    nbParams = pCount;
+    cudaMalloc(&d_params, nbParams * sizeof(double));
+    cudaMalloc(&d_Hessian, nbParams * nbParams * sizeof(double));
+    cudaMalloc(&d_Gradient, nbParams * sizeof(double));
+}
+void GpuOptimizationData::updateParams(const Eigen::VectorXd& h_params) {
+    cudaMemcpy(d_params, h_params.data(), nbParams * sizeof(double), cudaMemcpyHostToDevice);
+}
+
 GpuOptimizationData::~GpuOptimizationData() {
     if(d_pointsX) cudaFree(d_pointsX);
     if(d_pointsY) cudaFree(d_pointsY);
     if(d_partialErrors) cudaFree(d_partialErrors);
+    if(d_params) cudaFree(d_params);
+    if(d_widths) cudaFree(d_widths);
+    if(d_heights) cudaFree(d_heights);
+    if(d_Hessian) cudaFree(d_Hessian);
+    if(d_Gradient) cudaFree(d_Gradient);
 }
 
-#pragma region Kernels
+#pragma region ErrorKernel
 
 /* Potential base to reduce differently
 __device__ double blockReduceSum(double val) {
@@ -160,11 +182,207 @@ void computeErrorKernel(
     // TODO maybe reduce here?
     partialErrors[i] = point_error;
 }
+#pragma endregion
 
-__global__
-void jacobian_kernel(double* uData, double* J, const int uSize, const int goalSize)
+#pragma region HomographyKernels
+// Simple 3x3 Matrix Multiplication C = A * B
+__device__ void mmul(const double* A, const double* B, double* C) {
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            double sum = 0.0;
+            for (int k = 0; k < 3; k++) sum += A[i * 3 + k] * B[k * 3 + j];
+            C[i * 3 + j] = sum;
+        }
+    }
+}
+
+// Port of your eulerAngle function (Y-Z-X order)
+__device__ void buildRotation(double rx, double ry, double rz, double* R) {
+    // Precompute sin/cos
+    double cx = cos(rx), sx = sin(rx);
+    double cy = cos(ry), sy = sin(ry);
+    double cz = cos(rz), sz = sin(rz);
+
+    // Rx (Row-major: 1, 0, 0; 0, cx, -sx; 0, sx, cx)
+    double Rx[9] = {1,0,0, 0,cx,-sx, 0,sx,cx};
+    // Ry (Row-major: cy, 0, sy; 0, 1, 0; -sy, 0, cy)
+    double Ry[9] = {cy,0,sy, 0,1,0, -sy,0,cy};
+    // Rz (Row-major: cz, -sz, 0; sz, cz, 0; 0, 0, 1)
+    double Rz[9] = {cz,-sz,0, sz,cz,0, 0,0,1};
+
+    // R = Rx * Rz * Ry
+    double temp[9];
+    mmul(Rx, Rz, temp);
+    mmul(temp, Ry, R);
+}
+
+// THE CORE LOGIC: Converts 4 params -> 3x3 Homography
+__device__ void computeHomographyForImage(
+    const double* params4, 
+    int imgIdx, 
+    int refIdx,
+    const double* widths, 
+    const double* heights, 
+    double* H_out) 
 {
-    // TODO3 implement
+    double w = widths[imgIdx];
+    double h = heights[imgIdx];
+    double w_ref = widths[refIdx];
+    double h_ref = heights[refIdx];
+
+    double f = sqrt(w*w + h*h);
+    double Kinv[9] = {1.0/f, 0, 0,  0, 1.0/f, 0,  0, 0, 1};
+
+    // CPU Logic: if(i != referenceImage) apply alpha, else use Koriginal
+    double alpha = (imgIdx == refIdx) ? 0.0 : params4[3];
+    double f_new = f * pow(3.0, alpha); 
+    double Knew[9] = {f_new, 0, 0,  0, f_new, 0,  0, 0, 1};
+
+    // CPU Logic: if(i == referenceImage) Rx is forced to 0.0
+    double rx = (imgIdx == refIdx) ? 0.0 : params4[0];
+    double ry = params4[1];
+    double rz = params4[2];
+
+    double R[9];
+    buildRotation(rx, ry, rz, R);
+
+    // Translations (Note: Keep your specific X/Y swap if that's what your CPU Hcenter does)
+    double Hcenter[9] = {1,0,-h/2.0, 0,1,-w/2.0, 0,0,1};
+    double HoutInv[9] = {1,0,h_ref/2.0, 0,1,w_ref/2.0, 0,0,1};
+
+    double T1[9], T2[9], T3[9];
+    mmul(Kinv, Hcenter, T1);
+    mmul(R, T1, T2);
+    mmul(Knew, T2, T3);
+    mmul(HoutInv, T3, H_out);
+}
+#pragma endregion
+
+#pragma region HessianKernels
+// Helper to apply homography
+__device__ double2 applyH(const double* h, double px, double py) {
+    double x = h[0]*px + h[1]*py + h[2];
+    double y = h[3]*px + h[4]*py + h[5];
+    double w = h[6]*px + h[7]*py + h[8];
+    return make_double2(x/w, y/w);
+}
+
+// Computes residual for a specific point in one image vs the reference image
+__device__ double computeResidual(
+    const double* d_params, 
+    int imgIdx, int refIdx, 
+    const double* widths, const double* heights,
+    double px, double py, double ref_y_trans,
+    int overrideParamIdx = -1, double overrideVal = 0.0) 
+{
+    // 1. Prepare Parameters (Size 4)
+    double p[4];
+    
+    // Logic: If imgIdx is reference, params are all 0.0 (Identity/Fixed)
+    int startParam = imgIdx * 4;
+    
+    for(int i=0; i<4; ++i) {
+        int global_idx = startParam + i;
+        p[i] = (global_idx == overrideParamIdx) ? overrideVal : d_params[global_idx];
+    }
+
+    // 2. Build Homography on the fly
+    double H[9];
+    computeHomographyForImage(p, imgIdx, refIdx, widths, heights, H);
+
+    // 3. Apply
+    double2 p_trans = applyH(H, px, py);
+    return p_trans.y - ref_y_trans;
+}
+
+__global__ void accumulateHessianKernel(
+    const double* d_pointsX, const double* d_pointsY,
+    double* d_Hessian, double* d_Gradient, const double* d_params,
+    const double* d_widths, const double* d_heights,
+    int nbPoints, int nbImages, int nbParams, int refIdx, double lambda)
+{
+    // We use a local buffer for points to avoid re-calculating H for the base error
+    extern __shared__ double s_mem[]; 
+    double* local_ptsX = &s_mem[threadIdx.x * nbImages * 2];
+    double* local_ptsY = &local_ptsX[nbImages];
+
+    // Each thread handles one correspondence point across all images
+    int ptIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ptIdx >= nbPoints) return;
+
+    double avgX = 0, avgY = 0;
+    for (int i = 0; i < nbImages; ++i) {
+        double H[9];
+        // Use the actual parameters for each image
+        computeHomographyForImage(&d_params[i * 4], i, refIdx, d_widths, d_heights, H);
+        
+        double2 p = applyH(H, d_pointsX[ptIdx * nbImages + i], d_pointsY[ptIdx * nbImages + i]);
+        local_ptsX[i] = p.x;
+        local_ptsY[i] = p.y;
+        avgX += p.x;
+        avgY += p.y;
+    }
+    avgX /= (double)nbImages;
+    avgY /= (double)nbImages;
+
+    const double delta = 1e-6;
+    const double sqrtLambda = sqrt(lambda);
+
+    // 2. Iterate through each image to compute its Jacobian contribution
+    for (int imgIdx = 0; imgIdx < nbImages; ++imgIdx) {
+        int startParam = imgIdx * 4;
+        
+        // Base residuals for this image/point pair
+        double rx = sqrtLambda * (avgX - local_ptsX[imgIdx]);
+        double ry = (avgY - local_ptsY[imgIdx]);
+
+        double Jx[4] = {0, 0, 0, 0};
+        double Jy[4] = {0, 0, 0, 0};
+
+        for (int k = 0; k < 4; ++k) {
+            // CPU Logic: Skip Rx (0) and Alpha (3) for the reference image
+            if (imgIdx == refIdx && (k == 0 || k == 3)) continue;
+
+            // Perturb parameter
+            double p_perturbed[4];
+            for(int p_i=0; p_i<4; ++p_i) p_perturbed[p_i] = d_params[startParam + p_i];
+            p_perturbed[k] += delta;
+
+            double H_p[9];
+            computeHomographyForImage(p_perturbed, imgIdx, refIdx, d_widths, d_heights, H_p);
+            double2 p_delta = applyH(H_p, d_pointsX[ptIdx * nbImages + imgIdx], d_pointsY[ptIdx * nbImages + imgIdx]);
+
+            // Compute how the average shifts when this one point moves
+            double avgX_new = avgX + (p_delta.x - local_ptsX[imgIdx]) / (double)nbImages;
+            double avgY_new = avgY + (p_delta.y - local_ptsY[imgIdx]) / (double)nbImages;
+
+            // New residuals
+            double rx_delta = sqrtLambda * (avgX_new - p_delta.x);
+            double ry_delta = (avgY_new - p_delta.y);
+
+            // Jacobian (Finite Difference)
+            Jx[k] = (rx_delta - rx) / delta;
+            Jy[k] = (ry_delta - ry) / delta;
+        }
+
+        // 3. Accumulate Gradient and Hessian
+        for (int k = 0; k < 4; ++k) {
+            int row = startParam + k;
+            if (Jx[k] == 0.0 && Jy[k] == 0.0) continue;
+
+            // Gradient: - (Jx*rx + Jy*ry)
+            atomicAdd(&d_Gradient[row], -(Jx[k] * rx + Jy[k] * ry));
+
+            for (int m = 0; m < 4; ++m) {
+                int col = startParam + m;
+                if (Jx[m] == 0.0 && Jy[m] == 0.0) continue;
+
+                // Hessian: Jx_k * Jx_m + Jy_k * Jy_m
+                double val = (Jx[k] * Jx[m]) + (Jy[k] * Jy[m]);
+                atomicAdd(&d_Hessian[row * nbParams + col], val);
+            }
+        }
+    }
 }
 
 #pragma endregion
@@ -176,8 +394,10 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     verbose = statVerbose;
     statisticNbIterations = statisticNbJacobianComputations = statisticsNbInnerIterations = 0;
 
-    // Upload to GPUMem
+    // Upload to/Prepare GPUMem
     gpuData.uploadCorrespondences(correspondences);
+    gpuData.uploadMetadata(imageWidth, imageHeight);
+    gpuData.initSolverMemory(params.size());
 
     // TODO potentially: homographies on GPU. For now: CPU.
     // Init Error
@@ -186,7 +406,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     double rawError = computeError(gpuData, homographies);
     double initialError = rawError - goal;
 
-    // TODO3 this.
     Eigen::MatrixXd jacobi(1,params.size());
     computeJacobi(params, jacobi);
 
@@ -203,28 +422,33 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     {
         if (iter % 1000 == 0)
         {
-        std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
-        std::cout << "NewError: " << newError  << std::endl;
+            std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
+            std::cout << "NewError: " << newError  << std::endl;
         }
 
         // Error (and jacobi if needed)
         if (iter > 0) {
-            computeJacobi(params, jacobi);
             computeHomographies(params,homographies);
             rawError = computeError(gpuData, homographies);
         }
         double epsilon = goal - rawError;
 
+        Eigen::MatrixXd Hessian(params.size(), params.size());
+        Eigen::VectorXd gradient(params.size());
+        computeNormalEquations(params, Hessian, gradient, gpuData);
+
         // iteration to update lambda if not adapted
         unsigned int counter = 0;
         bool accepted = false; // true if an iteration makes improvement
         do{
-            // find delta
-            // TODO4 parallel solver (also: this is inefficient as hell as we compute jtranspose*j twice here, and another time earlier. what.)
-            Eigen::VectorXd delta(params.size());
-            Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
-            Id.setIdentity();
-            delta = (jacobi.transpose()*jacobi + lambda*Id).jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(jacobi.transpose()*epsilon);
+            /// Augment Diagonal (Levenberg-Marquardt)
+            Eigen::MatrixXd H_aug = Hessian;
+            for(int i=0; i<Hessian.rows(); ++i) H_aug(i,i) += lambda;
+
+            // Solve H * delta = g
+            // Using LDLT because H is Symmetric Positive Definite
+            Eigen::VectorXd delta = H_aug.ldlt().solve(gradient);
+            std::cout << "Delta:\n" << delta  << std::endl;
 
             // update parameters
             Eigen::VectorXd newParams(params + delta);
@@ -247,6 +471,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
                 accepted = false;
                 // TODO track this better
             }
+            return 1;
 
             // counter
             ++counter;
@@ -332,6 +557,41 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
     }
     return error;
     #endif
+}
+
+void ParallelLM::computeNormalEquations(const Eigen::VectorXd &params, Eigen::MatrixXd &H, Eigen::VectorXd &g, GpuOptimizationData gpuData) {
+    int P = params.size();
+    double lambda = 0.01; // Matches your CPU error function
+
+    gpuData.updateParams(params);
+    cudaMemset(gpuData.d_Hessian, 0, P * P * sizeof(double));
+    cudaMemset(gpuData.d_Gradient, 0, P * sizeof(double));
+
+    // Each thread needs: (nbImages * sizeof(double) * 2)
+    int threadsPerBlock = 128; // Reduced slightly to ensure shared mem fits
+    size_t sharedMemSize = threadsPerBlock * gpuData.nbImages * 2 * sizeof(double);
+
+    // Safety check: Most GPUs have 48KB of shared memory available by default
+    // If sharedMemSize > 48000, you must reduce threadsPerBlock
+    if (sharedMemSize > 48000) {
+        threadsPerBlock = 48000 / (gpuData.nbImages * 2 * sizeof(double));
+    }
+
+    int blocks = (gpuData.nbPoints + threadsPerBlock - 1) / threadsPerBlock;
+    
+    accumulateHessianKernel<<<blocks, threadsPerBlock, sharedMemSize>>>(
+        gpuData.d_pointsX, gpuData.d_pointsY,
+        gpuData.d_Hessian, gpuData.d_Gradient, gpuData.d_params,
+        gpuData.d_widths, gpuData.d_heights,
+        gpuData.nbPoints, gpuData.nbImages, gpuData.nbParams, 
+        referenceImage, lambda);
+    
+    cudaDeviceSynchronize(); // Ensure kernel finished before copy
+    
+    // Note: If d_Hessian was allocated as Column-Major (default for Eigen),
+    // the copy back will fill H correctly.
+    cudaMemcpy(H.data(), gpuData.d_Hessian, P * P * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(g.data(), gpuData.d_Gradient, P * sizeof(double), cudaMemcpyDeviceToHost);
 }
 
 // Note: This isn't optimized whatsoever.
