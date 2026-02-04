@@ -1,30 +1,10 @@
 #include "ParallelLM.h"
 
 #include <string.h>
-#include <cmath>
 #include <thrust/device_ptr.h>
 #include <thrust/reduce.h>
-#include <cooperative_groups.h>
-#include <cooperative_groups/reduce.h>
-namespace cg = cooperative_groups;
 
 #include "../common/utils_cuda.h"
-
-#pragma region Tests
-/*__global__
-void print_hello()
-{
-    printf("hello from kernel!\n");
-}
-
-void ParallelLM::test()
-{
-    print_hello<<<1, 1>>>();
-    GPU_ERRCHK( cudaPeekAtLastError() );
-
-    GPU_ERRCHK( cudaDeviceSynchronize() );
-}*/
-#pragma endregion
 
 ParallelLM::ParallelLM( const std::vector<Eigen::MatrixXd> &PointCorresp,
                         const Eigen::VectorXd imageWidths, const Eigen::VectorXd imageHeights,
