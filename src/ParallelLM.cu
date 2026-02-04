@@ -67,6 +67,28 @@ void GpuOptimizationData::uploadImageDimensions(const std::vector<double>& width
     cudaMemcpy(d_imageHeights, heights.data(), heights.size() * sizeof(double), cudaMemcpyHostToDevice);
 }
 
+void GpuOptimizationData::allocateJacobianBuffers(int nbImagesParam, int nbPointsParam, int pointThreadsPerBlock) {
+    // Only allocate if not already done
+    if(d_params != nullptr) return;
+    
+    nbImages = nbImagesParam;
+    nbPoints = nbPointsParam;
+    
+    // Calculate block count for Jacobian computation
+    pointBlocks = (nbPoints + pointThreadsPerBlock - 1) / pointThreadsPerBlock;
+    
+    // Allocate parameter buffers
+    cudaMalloc(&d_params, nbImagesParam * 4 * sizeof(double));  // 4 params per image
+    cudaMalloc(&d_perturbedParams, nbImagesParam * 4 * sizeof(double));
+    
+    // Allocate homography buffers
+    cudaMalloc(&d_baseHoms, nbImagesParam * 9 * sizeof(double));
+    cudaMalloc(&d_perturbedHoms, nbImagesParam * 9 * sizeof(double));
+    
+    // Allocate result buffer
+    cudaMalloc(&d_blockResults, pointBlocks * sizeof(double));
+}
+
 GpuOptimizationData::~GpuOptimizationData() {
     if(d_pointsX) cudaFree(d_pointsX);
     if(d_pointsY) cudaFree(d_pointsY);
@@ -74,6 +96,11 @@ GpuOptimizationData::~GpuOptimizationData() {
     if(d_homographies) cudaFree(d_homographies);
     if(d_imageWidths) cudaFree(d_imageWidths);
     if(d_imageHeights) cudaFree(d_imageHeights);
+    if(d_params) cudaFree(d_params);
+    if(d_perturbedParams) cudaFree(d_perturbedParams);
+    if(d_baseHoms) cudaFree(d_baseHoms);
+    if(d_perturbedHoms) cudaFree(d_perturbedHoms);
+    if(d_blockResults) cudaFree(d_blockResults);
 }
 
 #pragma region Kernels
@@ -484,17 +511,16 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     // Upload to GPUMem
     gpuData.uploadCorrespondences(correspondences);
 
-    // TODO potentially: homographies on GPU. For now: CPU.
-    // Init Error
-    std::vector<Eigen::Matrix3d> homographies(nbImages);
-    computeHomographies(params,homographies);
-    double rawError = computeError(gpuData, homographies);
-    double initialError = rawError - goal;
-
-    // Initial Jacobian - compare CPU vs GPU
-    
+    // === COMPUTE INITIAL HOMOGRAPHIES AND JACOBIAN ON GPU ===
     Eigen::MatrixXd jacobi(1,params.size());
     computeJacobiGPU(params, jacobi);
+    
+    // Compute error from the Jacobian computation (uses gpuData.d_baseHoms)
+    std::vector<Eigen::Matrix3d> emptyHomographies;  // Will use d_homographies from GPU
+    double rawError = computeError(gpuData, emptyHomographies);
+    double initialError = rawError - goal;
+
+    // Initial Jacobian comparison (optional debug)
     std::cout << "JacobiGPU:\n" << jacobi << std::endl;
     
     // Also compute CPU jacobian for comparison
@@ -516,7 +542,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         }
     }
     std::cout << "Max relative error: " << maxRelError << std::endl;
-    // Check difference
 
     // TODO2 This seems... odd - we need to do N later again. Maybe parallel?
     Eigen::MatrixXd N(jacobi.transpose()*jacobi);
@@ -535,11 +560,10 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         std::cout << "NewError: " << newError  << std::endl;
         }
 
-        // Error (and jacobi if needed)
+        // Jacobian computation happens ONCE per outer iteration, not per lambda adjustment
         if (iter > 0) {
             computeJacobiGPU(params, jacobi);
-            computeHomographies(params,homographies);
-            rawError = computeError(gpuData, homographies);
+            rawError = computeError(gpuData, emptyHomographies);
         }
         double epsilon = goal - rawError;
 
@@ -547,23 +571,23 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         unsigned int counter = 0;
         bool accepted = false; // true if an iteration makes improvement
         do{
-            // find delta
-            // TODO4 parallel solver (also: this is inefficient as hell as we compute jtranspose*j twice here, and another time earlier. what.)
+            // find delta using CURRENT jacobian
+            // This jacobian stays constant during lambda adjustments
             Eigen::VectorXd delta(params.size());
             Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
             Id.setIdentity();
             delta = (jacobi.transpose()*jacobi + lambda*Id).jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(jacobi.transpose()*epsilon);
 
-            //std::cout << "DeltaGPU:\n" << delta << std::endl;
-
             // update parameters
             Eigen::VectorXd newParams(params + delta);
 
-            // compute new error vector
-            std::vector<Eigen::Matrix3d> newHomographies(nbImages);
-            computeHomographies(newParams,newHomographies);
-            newError = computeError(gpuData, newHomographies);
-            double epsilon2 = goal-newError;
+            // Compute error ONLY - we do NOT recompute jacobian for lambda adjustment
+            // We only need to know if the new parameters are better
+            // Upload new params and compute homographies + error
+            cudaMemcpy(gpuData.d_params, newParams.data(), newParams.size() * sizeof(double), cudaMemcpyHostToDevice);
+            computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
+            newError = computeError(gpuData, emptyHomographies);
+            double epsilon2 = goal - newError;
 
             // compare error
             if(epsilon2 * epsilon2 < epsilon * epsilon) // if better
@@ -571,11 +595,14 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
                 lambda /= 10.0;
                 params = newParams;
                 accepted = true;
+                // The jacobian will be recomputed at the start of next iteration
             }else
             {
                 lambda *= 10.0;
                 accepted = false;
-                // TODO track this better
+                // Restore the d_params for the current (still valid) jacobi
+                cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
+                computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
             }
 
             // counter
@@ -601,23 +628,34 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
     double lambda = 0.01;
     #ifdef CUDA_LM_ERROR
 
-    // Prepare data
-    std::vector<double> h_homs;
-    for(const auto& H : homographies) {
-        Eigen::Matrix3d H_col = H.transpose();
-        for(int i=0; i<9; ++i) h_homs.push_back(H_col.data()[i]);
+    // If homographies provided, upload them; otherwise use existing GPU homographies
+    if(!homographies.empty()) {
+        // If homographies buffer not allocated, allocate it
+        if(!data.d_homographies) {
+            cudaMalloc(&data.d_homographies, data.nbImages * 9 * sizeof(double));
+        }
+        
+        std::vector<double> h_homs;
+        for(const auto& H : homographies) {
+            Eigen::Matrix3d H_col = H.transpose();
+            for(int i=0; i<9; ++i) h_homs.push_back(H_col.data()[i]);
+        }
+        cudaMemcpy(data.d_homographies, h_homs.data(), h_homs.size() * sizeof(double), cudaMemcpyHostToDevice);
+    } else {
+        // Use homographies computed in computeJacobiGPU (stored in d_baseHoms)
+        // Copy d_baseHoms to d_homographies for error computation
+        if(!data.d_homographies) {
+            cudaMalloc(&data.d_homographies, data.nbImages * 9 * sizeof(double));
+        }
+        cudaMemcpy(data.d_homographies, data.d_baseHoms, data.nbImages * 9 * sizeof(double), cudaMemcpyDeviceToDevice);
     }
-
-    double* d_homs;
-    cudaMalloc(&d_homs, h_homs.size() * sizeof(double));
-    cudaMemcpy(d_homs, h_homs.data(), h_homs.size() * sizeof(double), cudaMemcpyHostToDevice);
 
     int threadsPerBlock = 256;
     int blocks = (data.nbPoints + threadsPerBlock - 1) / threadsPerBlock;
     size_t sharedMemSize = data.nbImages * 9 * sizeof(double);
 
     computeErrorKernel<<<blocks, threadsPerBlock, sharedMemSize>>>(
-        data.d_pointsX, data.d_pointsY, d_homs, 
+        data.d_pointsX, data.d_pointsY, data.d_homographies, 
         data.d_partialErrors, data.nbImages, data.nbPoints, lambda
     );
 
@@ -625,11 +663,8 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
     GPU_ERRCHK(cudaPeekAtLastError());
     GPU_ERRCHK(cudaDeviceSynchronize());
 
-    // TODO mayben not reducec like this
     thrust::device_ptr<double> ptr(data.d_partialErrors);
     double totalError = thrust::reduce(ptr, ptr + data.nbPoints);
-
-    cudaFree(d_homs); // Free the small homography buffer
 
     return totalError;
     #else
@@ -702,28 +737,12 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
     
     double lambda = 0.01;
     
-    // === ALLOCATE ALL GPU MEMORY ONCE ===
-    double* d_params;
-    double* d_perturbedParams;
-    double* d_baseHoms;
-    double* d_perturbedHoms;
-    double* d_blockResults;
-    
-    // Allocate parameter buffers
-    cudaMalloc(&d_params, params.size() * sizeof(double));
-    cudaMalloc(&d_perturbedParams, params.size() * sizeof(double));
-    
-    // Allocate homography buffers
-    cudaMalloc(&d_baseHoms, nbImages * 9 * sizeof(double));
-    cudaMalloc(&d_perturbedHoms, nbImages * 9 * sizeof(double));
-    
-    // Allocate result buffer
+    // === ALLOCATE JACOBIAN BUFFERS ONCE ===
     int pointThreadsPerBlock = 256;
-    int pointBlocks = (gpuData.nbPoints + pointThreadsPerBlock - 1) / pointThreadsPerBlock;
-    cudaMalloc(&d_blockResults, pointBlocks * sizeof(double));
+    gpuData.allocateJacobianBuffers(nbImages, gpuData.nbPoints, pointThreadsPerBlock);
     
     // === UPLOAD PARAMETERS ONCE ===
-    cudaMemcpy(d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
     
     // === COMPUTE BASE HOMOGRAPHIES ONCE ===
     int threadsPerBlock = 128;
@@ -741,8 +760,8 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
     
     // Compute base homographies on GPU
     computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
-        d_params, gpuData.d_imageWidths, gpuData.d_imageHeights,
-        d_baseHoms, nbImages, referenceImage
+        gpuData.d_params, gpuData.d_imageWidths, gpuData.d_imageHeights,
+        gpuData.d_baseHoms, nbImages, referenceImage
     );
     GPU_ERRCHK(cudaPeekAtLastError());
     GPU_ERRCHK(cudaDeviceSynchronize());
@@ -756,25 +775,25 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
         
         // === ONLY UPDATE THE PERTURBED PARAMETER (tiny memcpy!) ===
         // Copy base params to perturbed params
-        cudaMemcpy(d_perturbedParams, d_params, params.size() * sizeof(double), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(gpuData.d_perturbedParams, gpuData.d_params, params.size() * sizeof(double), cudaMemcpyDeviceToDevice);
         
         // Update only the perturbed parameter
         double perturbedVal = params[paramIdx] + delta;
-        cudaMemcpy(d_perturbedParams + paramIdx, &perturbedVal, sizeof(double), cudaMemcpyHostToDevice);
+        cudaMemcpy(gpuData.d_perturbedParams + paramIdx, &perturbedVal, sizeof(double), cudaMemcpyHostToDevice);
         
         // Compute perturbed homographies (reuse same buffer)
         computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
-            d_perturbedParams, gpuData.d_imageWidths, gpuData.d_imageHeights,
-            d_perturbedHoms, nbImages, referenceImage
+            gpuData.d_perturbedParams, gpuData.d_imageWidths, gpuData.d_imageHeights,
+            gpuData.d_perturbedHoms, nbImages, referenceImage
         );
         GPU_ERRCHK(cudaPeekAtLastError());
         GPU_ERRCHK(cudaDeviceSynchronize());
         
         // Compute jacobian column using kernel
-        jacobianColumnKernel<<<pointBlocks, pointThreadsPerBlock, sharedMemSize>>>(
+        jacobianColumnKernel<<<gpuData.pointBlocks, pointThreadsPerBlock, sharedMemSize>>>(
             gpuData.d_pointsX, gpuData.d_pointsY,
-            d_params, d_baseHoms, d_perturbedHoms,
-            d_blockResults,
+            gpuData.d_params, gpuData.d_baseHoms, gpuData.d_perturbedHoms,
+            gpuData.d_blockResults,
             gpuData.d_imageWidths, gpuData.d_imageHeights,
             nbImages, gpuData.nbPoints, paramIdx, delta, lambda
         );
@@ -782,8 +801,8 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
         GPU_ERRCHK(cudaDeviceSynchronize());
         
         // Copy result back (just one scalar per block!)
-        std::vector<double> h_blockResults(pointBlocks);
-        cudaMemcpy(h_blockResults.data(), d_blockResults, pointBlocks * sizeof(double), cudaMemcpyDeviceToHost);
+        std::vector<double> h_blockResults(gpuData.pointBlocks);
+        cudaMemcpy(h_blockResults.data(), gpuData.d_blockResults, gpuData.pointBlocks * sizeof(double), cudaMemcpyDeviceToHost);
         
         // Sum all block results to get the final jacobian derivative
         double sum = 0.0;
@@ -795,15 +814,35 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
         jacobi.col(paramIdx)[0] = sum;
     }
     
-    // === CLEANUP - FREE ALL AT ONCE ===
-    cudaFree(d_params);
-    cudaFree(d_perturbedParams);
-    cudaFree(d_baseHoms);
-    cudaFree(d_perturbedHoms);
-    cudaFree(d_blockResults);
+    // Note: DON'T free here - buffers stay resident in gpuData for next iteration
 }
 
-// GPU-accelerated homography computation
+// GPU-only homography computation (keeps results on device)
+// Used during optimization loop where we need homographies to stay on GPU
+void ParallelLM::computeHomographiesGPUDevice(double* d_params, double* d_homographies)
+{
+    int threadsPerBlock = 128;
+    int blocks = (nbImages + threadsPerBlock - 1) / threadsPerBlock;
+    
+    // Ensure image dimensions are uploaded
+    if(!gpuData.d_imageWidths) {
+        std::vector<double> widthsVec(nbImages), heightsVec(nbImages);
+        for(int i = 0; i < nbImages; i++) {
+            widthsVec[i] = imageWidth[i];
+            heightsVec[i] = imageHeight[i];
+        }
+        gpuData.uploadImageDimensions(widthsVec, heightsVec);
+    }
+    
+    computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
+        d_params, gpuData.d_imageWidths, gpuData.d_imageHeights,
+        d_homographies, nbImages, referenceImage
+    );
+    GPU_ERRCHK(cudaPeekAtLastError());
+    GPU_ERRCHK(cudaDeviceSynchronize());
+}
+
+// GPU-accelerated homography computation (downloads to host)
 void ParallelLM::computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H)
 {
     double* d_params;
@@ -814,27 +853,8 @@ void ParallelLM::computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Ei
     double* d_homographies;
     cudaMalloc(&d_homographies, nbImages * 9 * sizeof(double));
     
-    // Prepare image dimensions
-    std::vector<double> widthsVec(nbImages), heightsVec(nbImages);
-    for(int i = 0; i < nbImages; i++) {
-        widthsVec[i] = imageWidth[i];
-        heightsVec[i] = imageHeight[i];
-    }
-    
-    if(!gpuData.d_imageWidths) {
-        gpuData.uploadImageDimensions(widthsVec, heightsVec);
-    }
-    
-    // Launch kernel
-    int threadsPerBlock = 128;
-    int blocks = (nbImages + threadsPerBlock - 1) / threadsPerBlock;
-    
-    computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
-        d_params, gpuData.d_imageWidths, gpuData.d_imageHeights,
-        d_homographies, nbImages, referenceImage
-    );
-    GPU_ERRCHK(cudaPeekAtLastError());
-    GPU_ERRCHK(cudaDeviceSynchronize());
+    // Use GPU-only version
+    computeHomographiesGPUDevice(d_params, d_homographies);
     
     // Copy results back
     std::vector<double> h_homographies(nbImages * 9);

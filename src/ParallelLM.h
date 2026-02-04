@@ -8,17 +8,33 @@
 
 struct GpuOptimizationData {
     const std::vector<Eigen::MatrixXd> stored_correspondences;
+    
+    // Point data (resident throughout optimization)
     double *d_pointsX = nullptr;
     double *d_pointsY = nullptr;
     double *d_partialErrors = nullptr;
+    
+    // Homographies (computed and reused each iteration)
     double *d_homographies = nullptr;  // All homographies: nbImages * 9
+    
+    // Image dimensions
     double *d_imageWidths = nullptr;
     double *d_imageHeights = nullptr;
+    
+    // Jacobian computation buffers (reused for all parameters)
+    double *d_params = nullptr;
+    double *d_perturbedParams = nullptr;
+    double *d_baseHoms = nullptr;
+    double *d_perturbedHoms = nullptr;
+    double *d_blockResults = nullptr;
+    int pointBlocks = 0;  // Cached for Jacobian computation
+    
     int nbPoints = 0;
     int nbImages = 0;
 
     void uploadCorrespondences(const std::vector<Eigen::MatrixXd>& correspondences);
     void uploadImageDimensions(const std::vector<double>& widths, const std::vector<double>& heights);
+    void allocateJacobianBuffers(int nbImages, int nbPoints, int pointThreadsPerBlock);
 
     ~GpuOptimizationData();
 };
@@ -45,6 +61,7 @@ protected:
     void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
     void computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
     void computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H);
+    void computeHomographiesGPUDevice(double* d_params, double* d_homographies);
 
     void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
     void computeKR(const Eigen::VectorXd &x, 
