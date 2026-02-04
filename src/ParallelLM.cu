@@ -582,10 +582,12 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             Eigen::VectorXd newParams(params + delta);
 
             // Compute error ONLY - we do NOT recompute jacobian for lambda adjustment
-            // We only need to know if the new parameters are better
-            // Upload new params and compute homographies + error
-            cudaMemcpy(gpuData.d_params, newParams.data(), newParams.size() * sizeof(double), cudaMemcpyHostToDevice);
-            computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
+            // Use d_perturbedParams as trial buffer (d_params stays as current accepted state)
+            cudaMemcpy(gpuData.d_perturbedParams, newParams.data(), newParams.size() * sizeof(double), cudaMemcpyHostToDevice);
+            computeHomographiesGPUDevice(gpuData.d_perturbedParams, gpuData.d_perturbedHoms);
+            
+            // Copy trial homographies to evaluation buffer
+            cudaMemcpy(gpuData.d_baseHoms, gpuData.d_perturbedHoms, nbImages * 9 * sizeof(double), cudaMemcpyDeviceToDevice);
             newError = computeError(gpuData, emptyHomographies);
             double epsilon2 = goal - newError;
 
@@ -593,6 +595,8 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             if(epsilon2 * epsilon2 < epsilon * epsilon) // if better
             {
                 lambda /= 10.0;
+                // Accept: promote trial to current using fast D2D copy
+                cudaMemcpy(gpuData.d_params, gpuData.d_perturbedParams, newParams.size() * sizeof(double), cudaMemcpyDeviceToDevice);
                 params = newParams;
                 accepted = true;
                 // The jacobian will be recomputed at the start of next iteration
@@ -600,9 +604,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             {
                 lambda *= 10.0;
                 accepted = false;
-                // Restore the d_params for the current (still valid) jacobi
-                cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
-                computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
             }
 
             // counter
