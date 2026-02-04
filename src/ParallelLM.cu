@@ -1,6 +1,7 @@
 #include "ParallelLM.h"
 
 #include <string.h>
+#include <cmath>
 #include <thrust/device_ptr.h>
 #include <thrust/reduce.h>
 #include <cooperative_groups.h>
@@ -55,10 +56,24 @@ void GpuOptimizationData::uploadCorrespondences(const std::vector<Eigen::MatrixX
     cudaMemcpy(d_pointsY, h_y.data(), totalElements * sizeof(double), cudaMemcpyHostToDevice);
 }
 
+void GpuOptimizationData::uploadImageDimensions(const std::vector<double>& widths, const std::vector<double>& heights) {
+    if(d_imageWidths) cudaFree(d_imageWidths);
+    if(d_imageHeights) cudaFree(d_imageHeights);
+    
+    cudaMalloc(&d_imageWidths, widths.size() * sizeof(double));
+    cudaMalloc(&d_imageHeights, heights.size() * sizeof(double));
+    
+    cudaMemcpy(d_imageWidths, widths.data(), widths.size() * sizeof(double), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_imageHeights, heights.data(), heights.size() * sizeof(double), cudaMemcpyHostToDevice);
+}
+
 GpuOptimizationData::~GpuOptimizationData() {
     if(d_pointsX) cudaFree(d_pointsX);
     if(d_pointsY) cudaFree(d_pointsY);
     if(d_partialErrors) cudaFree(d_partialErrors);
+    if(d_homographies) cudaFree(d_homographies);
+    if(d_imageWidths) cudaFree(d_imageWidths);
+    if(d_imageHeights) cudaFree(d_imageHeights);
 }
 
 #pragma region Kernels
@@ -161,10 +176,300 @@ void computeErrorKernel(
     partialErrors[i] = point_error;
 }
 
-__global__
-void jacobian_kernel(double* uData, double* J, const int uSize, const int goalSize)
+// Compute Euler angle rotation matrices on GPU
+__device__
+void deviceEulerAngle(const double x, const double y, const double z, double* R)
 {
-    // TODO3 implement
+    // Returns a 3x3 matrix in row-major format
+    // x rotation
+    double cx = cos(x), sx = sin(x);
+    double cy = cos(y), sy = sin(y);
+    double cz = cos(z), sz = sin(z);
+    
+    // Euler angle order: Y-Z-X (Rx * Rz * Ry)
+    // Build the combined rotation matrix
+    // Rz * Ry first, then Rx
+    
+    // Rz * Ry intermediate result
+    double ry00 = cy, ry01 = 0, ry02 = sy;
+    double ry10 = 0, ry11 = 1, ry12 = 0;
+    double ry20 = -sy, ry21 = 0, ry22 = cy;
+    
+    double rzy00 = cz * ry00 + (-sz) * ry10;
+    double rzy01 = cz * ry01 + (-sz) * ry11;
+    double rzy02 = cz * ry02 + (-sz) * ry12;
+    double rzy10 = sz * ry00 + cz * ry10;
+    double rzy11 = sz * ry01 + cz * ry11;
+    double rzy12 = sz * ry02 + cz * ry12;
+    
+    double rzy20 = ry20, rzy21 = ry21, rzy22 = ry22;
+    
+    // Now Rx * (Rz*Ry)
+    // Rx rotation matrix:
+    // [1,    0,      0  ]
+    // [0,  cos(x), -sin(x)]
+    // [0,  sin(x),  cos(x)]
+    // Result row 0: unchanged from rzy
+    // Result row 1: cos(x)*rzy[1,*] - sin(x)*rzy[2,*]
+    // Result row 2: sin(x)*rzy[1,*] + cos(x)*rzy[2,*]
+    R[0] = rzy00;
+    R[1] = rzy01;
+    R[2] = rzy02;
+    R[3] = cx * rzy10 - sx * rzy20;  // cos(x)*rzy10 - sin(x)*rzy20
+    R[4] = cx * rzy11 - sx * rzy21;  // cos(x)*rzy11 - sin(x)*rzy21
+    R[5] = cx * rzy12 - sx * rzy22;  // cos(x)*rzy12 - sin(x)*rzy22
+    R[6] = sx * rzy10 + cx * rzy20;  // sin(x)*rzy10 + cos(x)*rzy20
+    R[7] = sx * rzy11 + cx * rzy21;  // sin(x)*rzy11 + cos(x)*rzy21
+    R[8] = sx * rzy12 + cx * rzy22;  // sin(x)*rzy12 + cos(x)*rzy22
+}
+
+// Multiply 3x3 matrices in row-major format
+__device__
+void deviceMatMul3x3(const double* A, const double* B, double* C)
+{
+    for(int i = 0; i < 3; i++) {
+        for(int j = 0; j < 3; j++) {
+            C[i*3 + j] = A[i*3 + 0] * B[0*3 + j] + 
+                         A[i*3 + 1] * B[1*3 + j] + 
+                         A[i*3 + 2] * B[2*3 + j];
+        }
+    }
+}
+
+// Invert 3x3 matrix (device)
+__device__
+void deviceInverse3x3(const double* A, double* Ainv)
+{
+    double det = A[0] * (A[4]*A[8] - A[5]*A[7]) -
+                 A[1] * (A[3]*A[8] - A[5]*A[6]) +
+                 A[2] * (A[3]*A[7] - A[4]*A[6]);
+    
+    if(det == 0.0) {
+        Ainv[0] = Ainv[4] = Ainv[8] = 1.0;
+        Ainv[1] = Ainv[2] = Ainv[3] = Ainv[5] = Ainv[6] = Ainv[7] = 0.0;
+        return;
+    }
+    
+    double invDet = 1.0 / det;
+    Ainv[0] = (A[4]*A[8] - A[5]*A[7]) * invDet;
+    Ainv[1] = (A[2]*A[7] - A[1]*A[8]) * invDet;
+    Ainv[2] = (A[1]*A[5] - A[2]*A[4]) * invDet;
+    Ainv[3] = (A[5]*A[6] - A[3]*A[8]) * invDet;
+    Ainv[4] = (A[0]*A[8] - A[2]*A[6]) * invDet;
+    Ainv[5] = (A[2]*A[3] - A[0]*A[5]) * invDet;
+    Ainv[6] = (A[3]*A[7] - A[4]*A[6]) * invDet;
+    Ainv[7] = (A[1]*A[6] - A[0]*A[7]) * invDet;
+    Ainv[8] = (A[0]*A[4] - A[1]*A[3]) * invDet;
+}
+
+// Compute homographies for all images given parameters
+// One thread per image
+__global__
+void computeHomographiesKernel(
+    const double* params,
+    const double* imageWidths,
+    const double* imageHeights,
+    double* homographies,
+    int nbImages,
+    unsigned int referenceImage)
+{
+    int imageId = blockIdx.x * blockDim.x + threadIdx.x;
+    if(imageId >= nbImages) return;
+    
+    // Extract parameters for this image
+    // params layout: [Rx0, Ry0, Rz0, alpha0, Rx1, Ry1, Rz1, alpha1, ...]
+    double Rx = params[imageId * 4 + 0];
+    double Ry = params[imageId * 4 + 1];
+    double Rz = params[imageId * 4 + 2];
+    double alpha = params[imageId * 4 + 3];
+    
+    double imgWidth = imageWidths[imageId];
+    double imgHeight = imageHeights[imageId];
+    
+    // Build Koriginal (focal length = sqrt(w^2 + h^2))
+    double focalLength = sqrt(imgWidth * imgWidth + imgHeight * imgHeight);
+    double Koriginal[9] = {
+        focalLength, 0, 0,
+        0, focalLength, 0,
+        0, 0, 1
+    };
+    
+    // Build Knew
+    double Knew[9];
+    for(int i = 0; i < 9; i++) Knew[i] = Koriginal[i];
+    
+    if(imageId != referenceImage) {
+        double scale = pow(3.0, alpha);
+        Knew[0] *= scale;
+        Knew[4] *= scale;
+    }
+    
+    // Build centering homography Hcenter
+    double Hcenter[9] = {
+        1, 0, -imgHeight / 2.0,
+        0, 1, -imgWidth / 2.0,
+        0, 0, 1
+    };
+    
+    // Build rotation matrix R
+    double R[9];
+    if(imageId != referenceImage) {
+        deviceEulerAngle(Rx, Ry, Rz, R);
+    } else {
+        deviceEulerAngle(0.0, Ry, Rz, R);
+    }
+    
+    // Compute Koriginal_inv
+    double Koriginal_inv[9];
+    deviceInverse3x3(Koriginal, Koriginal_inv);
+    
+    // Compute H = HoutInv * Knew * R * Koriginal_inv * Hcenter
+    // where HoutInv centers back to image center
+    double HoutInv[9] = {
+        1, 0, imageHeights[referenceImage] / 2.0,
+        0, 1, imageWidths[referenceImage] / 2.0,
+        0, 0, 1
+    };
+    
+    // Temporary matrices for intermediate results
+    double temp1[9], temp2[9], temp3[9];
+    
+    deviceMatMul3x3(Koriginal_inv, Hcenter, temp1);
+    deviceMatMul3x3(R, temp1, temp2);
+    deviceMatMul3x3(Knew, temp2, temp3);
+    deviceMatMul3x3(HoutInv, temp3, &homographies[imageId * 9]);
+}
+
+// Compute error for a specific perturbation direction
+// One block processes all points and sums the jacobian derivative
+__global__
+void jacobianColumnKernel(
+    const double* __restrict__ pointsX,
+    const double* __restrict__ pointsY,
+    const double* __restrict__ baseParams,
+    const double* __restrict__ baseHomographies,
+    const double* __restrict__ perturbedHomographies,
+    double* __restrict__ jacobianResult,  // Single value output (summed derivative)
+    const double* __restrict__ imageWidths,
+    const double* __restrict__ imageHeights,
+    int nbImages,
+    int nbPoints,
+    int paramIndex,
+    double delta,
+    double lambda)
+{
+    extern __shared__ double s_data[];
+    
+    // Shared memory layout:
+    // [baseHoms: nbImages*9] [perturbedHoms: nbImages*9] [derivSum: blockDim.x]
+    double* s_baseHoms = s_data;
+    double* s_perturbedHoms = s_data + nbImages * 9;
+    double* s_derivSum = s_data + nbImages * 18;
+    
+    // Cooperative loading of homographies
+    for(int t = threadIdx.x; t < nbImages * 9; t += blockDim.x) {
+        s_baseHoms[t] = baseHomographies[t];
+        s_perturbedHoms[t] = perturbedHomographies[t];
+    }
+    __syncthreads();
+    
+    // Each thread processes one point and accumulates the derivative
+    int pointIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    double threadDerivSum = 0.0;
+    
+    if(pointIdx < nbPoints) {
+        int pointOffset = pointIdx * nbImages;
+        
+        // Compute error with base parameters
+        double baseError = 0.0;
+        {
+            double x_sum = 0.0, y_sum = 0.0;
+            for(int j = 0; j < nbImages; j++) {
+                double x = pointsX[pointOffset + j];
+                double y = pointsY[pointOffset + j];
+                const double* H = &s_baseHoms[j * 9];
+                
+                double wz = H[6]*x + H[7]*y + H[8];
+                double wx = (H[0]*x + H[1]*y + H[2]) / wz;
+                double wy = (H[3]*x + H[4]*y + H[5]) / wz;
+                
+                x_sum += wx;
+                y_sum += wy;
+            }
+            
+            double x_avg = x_sum / (double)nbImages;
+            double y_avg = y_sum / (double)nbImages;
+            
+            for(int j = 0; j < nbImages; j++) {
+                double x = pointsX[pointOffset + j];
+                double y = pointsY[pointOffset + j];
+                const double* H = &s_baseHoms[j * 9];
+                
+                double wz = H[6]*x + H[7]*y + H[8];
+                double wx = (H[0]*x + H[1]*y + H[2]) / wz;
+                double wy = (H[3]*x + H[4]*y + H[5]) / wz;
+                
+                double dx = x_avg - wx;
+                double dy = y_avg - wy;
+                baseError += lambda * dx * dx + dy * dy;  // Match MultiRectification.cpp error formula
+            }
+        }
+        
+        // Compute error with perturbed parameters
+        double perturbedError = 0.0;
+        {
+            double x_sum = 0.0, y_sum = 0.0;
+            for(int j = 0; j < nbImages; j++) {
+                double x = pointsX[pointOffset + j];
+                double y = pointsY[pointOffset + j];
+                const double* H = &s_perturbedHoms[j * 9];
+                
+                double wz = H[6]*x + H[7]*y + H[8];
+                double wx = (H[0]*x + H[1]*y + H[2]) / wz;
+                double wy = (H[3]*x + H[4]*y + H[5]) / wz;
+                
+                x_sum += wx;
+                y_sum += wy;
+            }
+            
+            double x_avg = x_sum / (double)nbImages;
+            double y_avg = y_sum / (double)nbImages;
+            
+            for(int j = 0; j < nbImages; j++) {
+                double x = pointsX[pointOffset + j];
+                double y = pointsY[pointOffset + j];
+                const double* H = &s_perturbedHoms[j * 9];
+                
+                double wz = H[6]*x + H[7]*y + H[8];
+                double wx = (H[0]*x + H[1]*y + H[2]) / wz;
+                double wy = (H[3]*x + H[4]*y + H[5]) / wz;
+                
+                double dx = x_avg - wx;
+                double dy = y_avg - wy;
+                perturbedError += lambda * dx * dx + dy * dy;  // Match MultiRectification.cpp error formula
+            }
+        }
+        
+        // Compute derivative: (f(x+delta) - f(x)) / delta
+        threadDerivSum = (perturbedError - baseError) / delta;
+    }
+    
+    // Store in shared memory
+    s_derivSum[threadIdx.x] = threadDerivSum;
+    __syncthreads();
+    
+    // Reduce across block
+    for(int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if(threadIdx.x < stride) {
+            s_derivSum[threadIdx.x] += s_derivSum[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    
+    // Thread 0 writes the final sum
+    if(threadIdx.x == 0) {
+        jacobianResult[blockIdx.x] = s_derivSum[0];
+    }
 }
 
 #pragma endregion
@@ -186,9 +491,32 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     double rawError = computeError(gpuData, homographies);
     double initialError = rawError - goal;
 
-    // TODO3 this.
+    // Initial Jacobian - compare CPU vs GPU
+    
     Eigen::MatrixXd jacobi(1,params.size());
-    computeJacobi(params, jacobi);
+    computeJacobiGPU(params, jacobi);
+    std::cout << "JacobiGPU:\n" << jacobi << std::endl;
+    
+    // Also compute CPU jacobian for comparison
+    Eigen::MatrixXd jacobiCPU(1,params.size());
+    computeJacobi(params, jacobiCPU);
+    std::cout << "JacobiCPU:\n" << jacobiCPU << std::endl;
+    
+    // Print difference
+    Eigen::MatrixXd diff = jacobi - jacobiCPU;
+    std::cout << "Jacobi Difference (GPU - CPU):\n" << diff << std::endl;
+    std::cout << "Jacobi Relative Error (max|diff|/|CPU|):\n";
+    double maxRelError = 0.0;
+    for(int i = 0; i < jacobiCPU.cols(); i++) {
+        double cpuVal = jacobiCPU(0, i);
+        double gpuVal = jacobi(0, i);
+        if(cpuVal != 0) {
+            double relErr = std::abs((gpuVal - cpuVal) / cpuVal);
+            maxRelError = std::max(maxRelError, relErr);
+        }
+    }
+    std::cout << "Max relative error: " << maxRelError << std::endl;
+    // Check difference
 
     // TODO2 This seems... odd - we need to do N later again. Maybe parallel?
     Eigen::MatrixXd N(jacobi.transpose()*jacobi);
@@ -209,7 +537,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 
         // Error (and jacobi if needed)
         if (iter > 0) {
-            computeJacobi(params, jacobi);
+            computeJacobiGPU(params, jacobi);
             computeHomographies(params,homographies);
             rawError = computeError(gpuData, homographies);
         }
@@ -225,6 +553,8 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
             Id.setIdentity();
             delta = (jacobi.transpose()*jacobi + lambda*Id).jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(jacobi.transpose()*epsilon);
+
+            //std::cout << "DeltaGPU:\n" << delta << std::endl;
 
             // update parameters
             Eigen::VectorXd newParams(params + delta);
@@ -363,6 +693,167 @@ void ParallelLM::computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &j
 
         jacobi.col(j)[0] = Xtmp;
     }
+}
+
+// GPU-accelerated Jacobian computation
+void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi)
+{
+    ++statisticNbJacobianComputations;
+    
+    double lambda = 0.01;
+    
+    // === ALLOCATE ALL GPU MEMORY ONCE ===
+    double* d_params;
+    double* d_perturbedParams;
+    double* d_baseHoms;
+    double* d_perturbedHoms;
+    double* d_blockResults;
+    
+    // Allocate parameter buffers
+    cudaMalloc(&d_params, params.size() * sizeof(double));
+    cudaMalloc(&d_perturbedParams, params.size() * sizeof(double));
+    
+    // Allocate homography buffers
+    cudaMalloc(&d_baseHoms, nbImages * 9 * sizeof(double));
+    cudaMalloc(&d_perturbedHoms, nbImages * 9 * sizeof(double));
+    
+    // Allocate result buffer
+    int pointThreadsPerBlock = 256;
+    int pointBlocks = (gpuData.nbPoints + pointThreadsPerBlock - 1) / pointThreadsPerBlock;
+    cudaMalloc(&d_blockResults, pointBlocks * sizeof(double));
+    
+    // === UPLOAD PARAMETERS ONCE ===
+    cudaMemcpy(d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
+    
+    // === COMPUTE BASE HOMOGRAPHIES ONCE ===
+    int threadsPerBlock = 128;
+    int blocks = (nbImages + threadsPerBlock - 1) / threadsPerBlock;
+    
+    // Prepare image dimensions if not already done
+    if(!gpuData.d_imageWidths) {
+        std::vector<double> widthsVec(nbImages), heightsVec(nbImages);
+        for(int i = 0; i < nbImages; i++) {
+            widthsVec[i] = imageWidth[i];
+            heightsVec[i] = imageHeight[i];
+        }
+        gpuData.uploadImageDimensions(widthsVec, heightsVec);
+    }
+    
+    // Compute base homographies on GPU
+    computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
+        d_params, gpuData.d_imageWidths, gpuData.d_imageHeights,
+        d_baseHoms, nbImages, referenceImage
+    );
+    GPU_ERRCHK(cudaPeekAtLastError());
+    GPU_ERRCHK(cudaDeviceSynchronize());
+    
+    // === PROCESS EACH PARAMETER ===
+    size_t sharedMemSize = (nbImages * 18 + pointThreadsPerBlock) * sizeof(double);
+    
+    for(unsigned int paramIdx = 0; paramIdx < params.size(); ++paramIdx)
+    {
+        double delta = std::max(std::min(std::fabs(params[paramIdx])*1.0e-4,1.0e-6),1.0e-13);
+        
+        // === ONLY UPDATE THE PERTURBED PARAMETER (tiny memcpy!) ===
+        // Copy base params to perturbed params
+        cudaMemcpy(d_perturbedParams, d_params, params.size() * sizeof(double), cudaMemcpyDeviceToDevice);
+        
+        // Update only the perturbed parameter
+        double perturbedVal = params[paramIdx] + delta;
+        cudaMemcpy(d_perturbedParams + paramIdx, &perturbedVal, sizeof(double), cudaMemcpyHostToDevice);
+        
+        // Compute perturbed homographies (reuse same buffer)
+        computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
+            d_perturbedParams, gpuData.d_imageWidths, gpuData.d_imageHeights,
+            d_perturbedHoms, nbImages, referenceImage
+        );
+        GPU_ERRCHK(cudaPeekAtLastError());
+        GPU_ERRCHK(cudaDeviceSynchronize());
+        
+        // Compute jacobian column using kernel
+        jacobianColumnKernel<<<pointBlocks, pointThreadsPerBlock, sharedMemSize>>>(
+            gpuData.d_pointsX, gpuData.d_pointsY,
+            d_params, d_baseHoms, d_perturbedHoms,
+            d_blockResults,
+            gpuData.d_imageWidths, gpuData.d_imageHeights,
+            nbImages, gpuData.nbPoints, paramIdx, delta, lambda
+        );
+        GPU_ERRCHK(cudaPeekAtLastError());
+        GPU_ERRCHK(cudaDeviceSynchronize());
+        
+        // Copy result back (just one scalar per block!)
+        std::vector<double> h_blockResults(pointBlocks);
+        cudaMemcpy(h_blockResults.data(), d_blockResults, pointBlocks * sizeof(double), cudaMemcpyDeviceToHost);
+        
+        // Sum all block results to get the final jacobian derivative
+        double sum = 0.0;
+        for(double val : h_blockResults) {
+            sum += val;
+        }
+        
+        // Store jacobian column value
+        jacobi.col(paramIdx)[0] = sum;
+    }
+    
+    // === CLEANUP - FREE ALL AT ONCE ===
+    cudaFree(d_params);
+    cudaFree(d_perturbedParams);
+    cudaFree(d_baseHoms);
+    cudaFree(d_perturbedHoms);
+    cudaFree(d_blockResults);
+}
+
+// GPU-accelerated homography computation
+void ParallelLM::computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H)
+{
+    double* d_params;
+    cudaMalloc(&d_params, x.size() * sizeof(double));
+    cudaMemcpy(d_params, x.data(), x.size() * sizeof(double), cudaMemcpyHostToDevice);
+    
+    // Allocate space for homographies on GPU
+    double* d_homographies;
+    cudaMalloc(&d_homographies, nbImages * 9 * sizeof(double));
+    
+    // Prepare image dimensions
+    std::vector<double> widthsVec(nbImages), heightsVec(nbImages);
+    for(int i = 0; i < nbImages; i++) {
+        widthsVec[i] = imageWidth[i];
+        heightsVec[i] = imageHeight[i];
+    }
+    
+    if(!gpuData.d_imageWidths) {
+        gpuData.uploadImageDimensions(widthsVec, heightsVec);
+    }
+    
+    // Launch kernel
+    int threadsPerBlock = 128;
+    int blocks = (nbImages + threadsPerBlock - 1) / threadsPerBlock;
+    
+    computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
+        d_params, gpuData.d_imageWidths, gpuData.d_imageHeights,
+        d_homographies, nbImages, referenceImage
+    );
+    GPU_ERRCHK(cudaPeekAtLastError());
+    GPU_ERRCHK(cudaDeviceSynchronize());
+    
+    // Copy results back
+    std::vector<double> h_homographies(nbImages * 9);
+    cudaMemcpy(h_homographies.data(), d_homographies, nbImages * 9 * sizeof(double), cudaMemcpyDeviceToHost);
+    
+    // Convert to Eigen matrices (stored in row-major on GPU, convert to Eigen format)
+    if(H.size() != nbImages) {
+        H.clear();
+        H.resize(nbImages);
+    }
+    
+    for(int i = 0; i < nbImages; i++) {
+        Eigen::Map<Eigen::Matrix3d> H_map(&h_homographies[i * 9], 3, 3);
+        H[i] = H_map;
+    }
+    
+    // Cleanup
+    cudaFree(d_params);
+    cudaFree(d_homographies);
 }
 #pragma endregion
 

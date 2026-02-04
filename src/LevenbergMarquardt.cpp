@@ -1,7 +1,7 @@
 #include "LevenbergMarquardt.hpp"
 
 #include <cmath>
-#include <iostream> 
+#include <iostream>
 #include <fstream> 
 
 
@@ -27,6 +27,7 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
 
   // compute the jacobian
   levenbergMarquardtJacobian_A(a,J);
+  std::cout << "JacobiCPU:\n" << J << std::endl;
 
   // lambda parameter : decides if LM is a Gauss-Newton method or a gradient descent method.
   // lambda = 1.0e-3 x average of diag(N=J^T.J)  is a typical starting value.
@@ -60,7 +61,7 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
       Eigen::MatrixXd Id(J.transpose()*J);
       Id.setIdentity();
       delta_a = (J.transpose()*J + lambda*Id).jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(J.transpose()*epsilon);
-
+      //std::cout << "DeltaCPU:\n" << delta_a << std::endl;
       // update parameters
       Eigen::VectorXd a2(a + delta_a);
 

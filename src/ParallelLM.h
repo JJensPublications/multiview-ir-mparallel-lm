@@ -11,10 +11,14 @@ struct GpuOptimizationData {
     double *d_pointsX = nullptr;
     double *d_pointsY = nullptr;
     double *d_partialErrors = nullptr;
+    double *d_homographies = nullptr;  // All homographies: nbImages * 9
+    double *d_imageWidths = nullptr;
+    double *d_imageHeights = nullptr;
     int nbPoints = 0;
     int nbImages = 0;
 
     void uploadCorrespondences(const std::vector<Eigen::MatrixXd>& correspondences);
+    void uploadImageDimensions(const std::vector<double>& widths, const std::vector<double>& heights);
 
     ~GpuOptimizationData();
 };
@@ -39,7 +43,8 @@ public:
 protected:
     double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies);
     void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
-
+    void computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
+    void computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H);
 
     void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
     void computeKR(const Eigen::VectorXd &x, 
