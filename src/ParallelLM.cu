@@ -87,6 +87,13 @@ void GpuOptimizationData::allocateJacobianBuffers(int nbImagesParam, int nbPoint
     
     // Allocate result buffer
     cudaMalloc(&d_blockResults, pointBlocks * sizeof(double));
+    
+    // Allocate batched buffers (4 parallel streams)
+    for(int i = 0; i < BATCH_SIZE; i++) {
+        cudaMalloc(&d_perturbedParams_batch[i], nbImagesParam * 4 * sizeof(double));
+        cudaMalloc(&d_perturbedHoms_batch[i], nbImagesParam * 9 * sizeof(double));
+        cudaMalloc(&d_blockResults_batch[i], pointBlocks * sizeof(double));
+    }
 }
 
 GpuOptimizationData::~GpuOptimizationData() {
@@ -101,6 +108,13 @@ GpuOptimizationData::~GpuOptimizationData() {
     if(d_baseHoms) cudaFree(d_baseHoms);
     if(d_perturbedHoms) cudaFree(d_perturbedHoms);
     if(d_blockResults) cudaFree(d_blockResults);
+    
+    // Free batched buffers
+    for(int i = 0; i < BATCH_SIZE; i++) {
+        if(d_perturbedParams_batch[i]) cudaFree(d_perturbedParams_batch[i]);
+        if(d_perturbedHoms_batch[i]) cudaFree(d_perturbedHoms_batch[i]);
+        if(d_blockResults_batch[i]) cudaFree(d_blockResults_batch[i]);
+    }
 }
 
 #pragma region Kernels
@@ -767,57 +781,82 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
     GPU_ERRCHK(cudaPeekAtLastError());
     GPU_ERRCHK(cudaDeviceSynchronize());
     
-    // === PROCESS EACH PARAMETER ===
+    // === PROCESS EACH PARAMETER IN BATCHES ===
     size_t sharedMemSize = (nbImages * 18 + pointThreadsPerBlock) * sizeof(double);
     
-    for(unsigned int paramIdx = 0; paramIdx < params.size(); ++paramIdx)
-    {
-        double delta = std::max(std::min(std::fabs(params[paramIdx])*1.0e-4,1.0e-6),1.0e-13);
-        
-        // === ONLY UPDATE THE PERTURBED PARAMETER (tiny memcpy!) ===
-        // Copy base params to perturbed params
-        cudaMemcpy(gpuData.d_perturbedParams, gpuData.d_params, params.size() * sizeof(double), cudaMemcpyDeviceToDevice);
-        
-        // Update only the perturbed parameter
-        double perturbedVal = params[paramIdx] + delta;
-        cudaMemcpy(gpuData.d_perturbedParams + paramIdx, &perturbedVal, sizeof(double), cudaMemcpyHostToDevice);
-        
-        // Compute perturbed homographies (reuse same buffer)
-        // NOTE: No synchronization here - kernels can pipeline
-        computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
-            gpuData.d_perturbedParams, gpuData.d_imageWidths, gpuData.d_imageHeights,
-            gpuData.d_perturbedHoms, nbImages, referenceImage
-        );
-        GPU_ERRCHK(cudaPeekAtLastError());
-        
-        // Compute jacobian column using kernel
-        // NOTE: No synchronization here - kernels can pipeline
-        jacobianColumnKernel<<<gpuData.pointBlocks, pointThreadsPerBlock, sharedMemSize>>>(
-            gpuData.d_pointsX, gpuData.d_pointsY,
-            gpuData.d_params, gpuData.d_baseHoms, gpuData.d_perturbedHoms,
-            gpuData.d_blockResults,
-            gpuData.d_imageWidths, gpuData.d_imageHeights,
-            nbImages, gpuData.nbPoints, paramIdx, delta, lambda
-        );
-        GPU_ERRCHK(cudaPeekAtLastError());
-        
-        // Copy result back (just one scalar per block!)
-        // We must copy per-parameter since we reuse d_blockResults
-        std::vector<double> h_blockResults(gpuData.pointBlocks);
-        cudaMemcpy(h_blockResults.data(), gpuData.d_blockResults, gpuData.pointBlocks * sizeof(double), cudaMemcpyDeviceToHost);
-        
-        // Sum all block results to get the final jacobian derivative
-        double sum = 0.0;
-        for(double val : h_blockResults) {
-            sum += val;
-        }
-        
-        // Store jacobian column value
-        jacobi.col(paramIdx)[0] = sum;
+    // Create local streams for batched processing
+    cudaStream_t streams[gpuData.BATCH_SIZE];
+    for(int i = 0; i < gpuData.BATCH_SIZE; i++) {
+        cudaStreamCreate(&streams[i]);
     }
     
-    // Final sync to ensure all GPU work is complete
-    GPU_ERRCHK(cudaDeviceSynchronize());
+    for(unsigned int batchStart = 0; batchStart < params.size(); batchStart += gpuData.BATCH_SIZE)
+    {
+        int batchSize = std::min((unsigned int)gpuData.BATCH_SIZE, (unsigned int)(params.size() - batchStart));
+        
+        // === QUEUE ALL KERNELS FOR BATCH ===
+        for(int b = 0; b < batchSize; b++) {
+            unsigned int paramIdx = batchStart + b;
+            double delta = std::max(std::min(std::fabs(params[paramIdx])*1.0e-4,1.0e-6),1.0e-13);
+            
+            // D2D copy of base params to batch buffer on stream b
+            cudaMemcpyAsync(gpuData.d_perturbedParams_batch[b], gpuData.d_params, 
+                           params.size() * sizeof(double), cudaMemcpyDeviceToDevice, streams[b]);
+            GPU_ERRCHK(cudaPeekAtLastError());
+            
+            // Update only the perturbed parameter on stream b
+            double perturbedVal = params[paramIdx] + delta;
+            cudaMemcpyAsync(gpuData.d_perturbedParams_batch[b] + paramIdx, &perturbedVal, 
+                           sizeof(double), cudaMemcpyHostToDevice, streams[b]);
+            GPU_ERRCHK(cudaPeekAtLastError());
+            
+            // Compute perturbed homographies on stream b
+            computeHomographiesKernel<<<blocks, threadsPerBlock, 0, streams[b]>>>(
+                gpuData.d_perturbedParams_batch[b], gpuData.d_imageWidths, gpuData.d_imageHeights,
+                gpuData.d_perturbedHoms_batch[b], nbImages, referenceImage
+            );
+            GPU_ERRCHK(cudaPeekAtLastError());
+            
+            // Compute jacobian column on stream b
+            jacobianColumnKernel<<<gpuData.pointBlocks, pointThreadsPerBlock, sharedMemSize, streams[b]>>>(
+                gpuData.d_pointsX, gpuData.d_pointsY,
+                gpuData.d_params, gpuData.d_baseHoms, gpuData.d_perturbedHoms_batch[b],
+                gpuData.d_blockResults_batch[b],
+                gpuData.d_imageWidths, gpuData.d_imageHeights,
+                nbImages, gpuData.nbPoints, paramIdx, delta, lambda
+            );
+            GPU_ERRCHK(cudaPeekAtLastError());
+        }
+        
+        // === SYNC ALL STREAMS IN BATCH ===
+        for(int b = 0; b < batchSize; b++) {
+            cudaStreamSynchronize(streams[b]);
+        }
+        
+        // === COLLECT RESULTS FROM BATCH ===
+        for(int b = 0; b < batchSize; b++) {
+            unsigned int paramIdx = batchStart + b;
+            
+            // Copy result back from stream b
+            std::vector<double> h_blockResults(gpuData.pointBlocks);
+            cudaMemcpy(h_blockResults.data(), gpuData.d_blockResults_batch[b], 
+                      gpuData.pointBlocks * sizeof(double), cudaMemcpyDeviceToHost);
+            
+            // Sum all block results to get the final jacobian derivative
+            double sum = 0.0;
+            for(double val : h_blockResults) {
+                sum += val;
+            }
+            
+            // Store jacobian column value
+            jacobi.col(paramIdx)[0] = sum;
+        }
+    }
+    
+    // Clean up streams
+    for(int i = 0; i < gpuData.BATCH_SIZE; i++) {
+        cudaStreamDestroy(streams[i]);
+    }
     
     // Note: DON'T free here - buffers stay resident in gpuData for next iteration
 }

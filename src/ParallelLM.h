@@ -29,6 +29,12 @@ struct GpuOptimizationData {
     double *d_blockResults = nullptr;
     int pointBlocks = 0;  // Cached for Jacobian computation
     
+    // Batched Jacobian buffers (4 parallel streams)
+    static const int BATCH_SIZE = 4;
+    double *d_perturbedParams_batch[BATCH_SIZE] = {nullptr};
+    double *d_perturbedHoms_batch[BATCH_SIZE] = {nullptr};
+    double *d_blockResults_batch[BATCH_SIZE] = {nullptr};
+    
     int nbPoints = 0;
     int nbImages = 0;
 
