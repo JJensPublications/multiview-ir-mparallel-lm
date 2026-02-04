@@ -1,8 +1,23 @@
 #ifndef ParallelLM_h
 #define ParallelLM_h
 
+#define CUDA_LM_ERROR
+
 #pragma once
 #include <Eigen/Dense>
+
+struct GpuOptimizationData {
+    const std::vector<Eigen::MatrixXd> stored_correspondences;
+    double *d_pointsX = nullptr;
+    double *d_pointsY = nullptr;
+    double *d_partialErrors = nullptr;
+    int nbPoints = 0;
+    int nbImages = 0;
+
+    void uploadCorrespondences(const std::vector<Eigen::MatrixXd>& correspondences);
+
+    ~GpuOptimizationData();
+};
 
 class ParallelLM
 {
@@ -22,7 +37,7 @@ public:
     int minimize(Eigen::VectorXd &a, const double &X, const unsigned int nbMaxIterations, const bool statVerbose = true);
 
 protected:
-    double error(std::vector<Eigen::Matrix3d> homographies, std::vector<Eigen::MatrixXd> correspondences, int nbImages);
+    double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies);
     void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
 
 
@@ -48,16 +63,13 @@ protected:
     
     void test();
 
+    GpuOptimizationData gpuData;
 
     // Some stats. Dunno where we will put these yet so lets put them here first
     unsigned int statisticNbIterations;
     unsigned int statisticNbJacobianComputations; // Will have to be seen if this is actually applicable
     unsigned int statisticsNbInnerIterations;
     bool verbose;
-};
-
-struct ParallelLMDeviceData {
-    int nbImages;
 };
 
 #endif

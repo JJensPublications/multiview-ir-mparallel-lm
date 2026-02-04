@@ -19,7 +19,7 @@
 #include "timer.h"
 
 #define log_msg(...)    LOG::MESSAGE(__VA_ARGS__)
-#define log_err(...)    LOG::ERROR  (__VA_ARGS__)
+#define log_err(...)    LOG::ERR  (__VA_ARGS__)
 
 struct LOG
 {
@@ -36,7 +36,7 @@ struct LOG
     }
 
     template <typename... Args>
-    static void ERROR(const std::string &format, Args &&...args)
+    static void ERR(const std::string &format, Args &&...args)
     {
         const std::string formatted = fmt::format(format, std::forward<Args>(args)...);
         std::cerr << formatted << std::endl;
