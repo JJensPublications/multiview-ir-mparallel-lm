@@ -783,14 +783,15 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
         cudaMemcpy(gpuData.d_perturbedParams + paramIdx, &perturbedVal, sizeof(double), cudaMemcpyHostToDevice);
         
         // Compute perturbed homographies (reuse same buffer)
+        // NOTE: No synchronization here - kernels can pipeline
         computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
             gpuData.d_perturbedParams, gpuData.d_imageWidths, gpuData.d_imageHeights,
             gpuData.d_perturbedHoms, nbImages, referenceImage
         );
         GPU_ERRCHK(cudaPeekAtLastError());
-        GPU_ERRCHK(cudaDeviceSynchronize());
         
         // Compute jacobian column using kernel
+        // NOTE: No synchronization here - kernels can pipeline
         jacobianColumnKernel<<<gpuData.pointBlocks, pointThreadsPerBlock, sharedMemSize>>>(
             gpuData.d_pointsX, gpuData.d_pointsY,
             gpuData.d_params, gpuData.d_baseHoms, gpuData.d_perturbedHoms,
@@ -799,9 +800,9 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
             nbImages, gpuData.nbPoints, paramIdx, delta, lambda
         );
         GPU_ERRCHK(cudaPeekAtLastError());
-        GPU_ERRCHK(cudaDeviceSynchronize());
         
         // Copy result back (just one scalar per block!)
+        // We must copy per-parameter since we reuse d_blockResults
         std::vector<double> h_blockResults(gpuData.pointBlocks);
         cudaMemcpy(h_blockResults.data(), gpuData.d_blockResults, gpuData.pointBlocks * sizeof(double), cudaMemcpyDeviceToHost);
         
@@ -814,6 +815,9 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
         // Store jacobian column value
         jacobi.col(paramIdx)[0] = sum;
     }
+    
+    // Final sync to ensure all GPU work is complete
+    GPU_ERRCHK(cudaDeviceSynchronize());
     
     // Note: DON'T free here - buffers stay resident in gpuData for next iteration
 }
