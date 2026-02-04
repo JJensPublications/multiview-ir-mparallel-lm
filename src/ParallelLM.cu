@@ -3,6 +3,9 @@
 #include <string.h>
 #include <thrust/device_ptr.h>
 #include <thrust/reduce.h>
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+namespace cg = cooperative_groups;
 
 #include "../common/utils_cuda.h"
 
@@ -59,6 +62,32 @@ GpuOptimizationData::~GpuOptimizationData() {
 }
 
 #pragma region Kernels
+
+/* Potential base to reduce differently
+__device__ double blockReduceSum(double val) {
+    static __shared__ double shared[32]; // Shared mem for the 32 partial sums
+    int lane = threadIdx.x % 32;
+    int wid = threadIdx.x / 32;
+
+    // 1. Warp-level reduction
+    cg::thread_block_tile<32> tile = cg::tiled_partition<32>(cg::this_thread_block());
+    double sum = cg::reduce(tile, val, cg::plus<double>());
+
+    // 2. Save the sum from each warp to shared memory
+    if (lane == 0) shared[wid] = sum;
+
+    __syncthreads(); // Wait for all partial sums
+
+    // 3. Final warp reduction (assuming block size <= 1024, max 32 warps)
+    sum = (threadIdx.x < blockDim.x / 32.0) ? shared[lane] : 0.0;
+    
+    if (wid == 0) {
+        sum = cg::reduce(tile, sum, cg::plus<double>());
+    }
+
+    return sum;
+}*/
+
 __global__
 void computeErrorKernel(
     const double* __restrict__ pointsX, 
@@ -69,6 +98,13 @@ void computeErrorKernel(
     int nbPoints, 
     double lambda) 
 {
+    extern __shared__ double s_homs[];
+    // Cooperative loading of H into shared memory
+    for (int t = threadIdx.x; t < nbImages * 9; t += blockDim.x) {
+        s_homs[t] = homographies[t];
+    }
+    __syncthreads();
+
     // Each thread handles one correspondence point 'i'
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nbPoints) return;
@@ -88,7 +124,7 @@ void computeErrorKernel(
         // [H0 H1 H2]
         // [H3 H4 H5]
         // [H6 H7 H8]
-        const double* H = &homographies[j * 9];
+        const double* H = &s_homs[j * 9];
         
         // Replaces homographies[j] * tmp
         // z is always 1
@@ -110,7 +146,7 @@ void computeErrorKernel(
         double x = pointsX[pointOffset + j];
         double y = pointsY[pointOffset + j];
         
-        const double* H = &homographies[j * 9];
+        const double* H = &s_homs[j * 9];
 
         double wz = H[6]*x + H[7]*y + H[8];
         double wx = (H[0]*x + H[1]*y + H[2]) / wz;
@@ -121,6 +157,7 @@ void computeErrorKernel(
         point_error += (lambda * dx * dx) + (dy * dy);
     }
 
+    // TODO maybe reduce here?
     partialErrors[i] = point_error;
 }
 
@@ -233,12 +270,12 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
 {
     double lambda = 0.01;
     #ifdef CUDA_LM_ERROR
-    // Prepare data (some of this might change)
-    // 1. Flatten and upload ONLY the 3x3 matrices (very small data)
+
+    // Prepare data
     std::vector<double> h_homs;
     for(const auto& H : homographies) {
-        Eigen::Matrix3d H_col = H.transpose();  // Now column-major logical
-        for(int i=0; i<9; ++i) h_homs.push_back(H_col.data()[i]);  // Still row-major physical, but content is transposed
+        Eigen::Matrix3d H_col = H.transpose();
+        for(int i=0; i<9; ++i) h_homs.push_back(H_col.data()[i]);
     }
 
     double* d_homs;
@@ -247,8 +284,9 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
 
     int threadsPerBlock = 256;
     int blocks = (data.nbPoints + threadsPerBlock - 1) / threadsPerBlock;
+    size_t sharedMemSize = data.nbImages * 9 * sizeof(double);
 
-    computeErrorKernel<<<blocks, threadsPerBlock>>>(
+    computeErrorKernel<<<blocks, threadsPerBlock, sharedMemSize>>>(
         data.d_pointsX, data.d_pointsY, d_homs, 
         data.d_partialErrors, data.nbImages, data.nbPoints, lambda
     );
@@ -257,7 +295,7 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
     GPU_ERRCHK(cudaPeekAtLastError());
     GPU_ERRCHK(cudaDeviceSynchronize());
 
-    // TODO check
+    // TODO mayben not reducec like this
     thrust::device_ptr<double> ptr(data.d_partialErrors);
     double totalError = thrust::reduce(ptr, ptr + data.nbPoints);
 
