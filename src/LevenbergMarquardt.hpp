@@ -50,10 +50,6 @@ protected :
   /// return true if the error has decreased, false if the error has increased
   bool levenbergMarquardtCheckImprovement(const Eigen::VectorXd &epsilonBefore, const Eigen::VectorXd &epsilonAfter) const;
 
-  ///////////////////////////////////////////////////////////////////////
-  /// print some statistics of the error vector
-  void errorStat(const Eigen::VectorXd &vecError, const Eigen::VectorXd &targetError) const; 
-
 
 
 protected :

@@ -455,14 +455,14 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     double lambda = 1.0e-3 * average/(double)JtJ.rows();
 
     double newError = 0;
-    std::cout << "InitError: " << rawError  << std::endl;
+    log_msg("InitError: {:.6g}", rawError);
     
     for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
     {
-        if (iter % 1000 == 0 && verbose)
+        if (iter % 1000 == 0)
         {
-            std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
-            if (iter != 0) std::cout << "NewError: " << newError  << std::endl;
+            log_msg("Iter: {}/{}", iter, nbMaxIteration);
+            if (iter != 0) log_msg("NewError: {:.6g}", newError);
         }
 
         // Recompute Jacobian/Gradient if we accepted a step
@@ -517,7 +517,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
              
              ++counter;
              if(counter > 100){
-                if(verbose) std::cout << statistics("true", initialError, (rawError-goal));
+                log_msg("{}", statistics("true", initialError, (rawError-goal)));
                 return 1;
             }
             ++statisticsNbInnerIterations;
@@ -567,7 +567,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 
             ++counter;
             if(counter > 100){
-                if(verbose) std::cout << statistics("true", initialError, (rawError-goal));
+                log_msg("{}", statistics("true", initialError, (rawError-goal)));
                 return 1;
             }
             ++statisticsNbInnerIterations;
@@ -578,7 +578,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         ++statisticNbIterations;
     }
 
-    if(verbose) std::cout << statistics("false", initialError, (newError-goal));
+    log_msg("{}", statistics("false", initialError, (newError-goal)));
     return 1;
 #else
     // Init Error
@@ -611,13 +611,13 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     double lambda = 1.0e-3 * average/(double)N.rows();
 
     double newError = 0;
-    std::cout << "InitError: " << rawError  << std::endl;
+    log_msg("InitError: {:.6g}", rawError);
     for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
     {
         if (iter % 1000 == 0)
         {
-        std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
-        std::cout << "NewError: " << newError  << std::endl;
+            log_msg("Iter: {}/{}", iter, nbMaxIteration);
+            if (iter != 0) log_msg("NewError: {:.6g}", newError);
         }
 
         // Error (and jacobi if needed)
@@ -677,7 +677,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             // counter
             ++counter;
             if(counter > 100){
-                if(verbose) std::cout << statistics("true", initialError, (rawError-goal));
+                log_msg("{}", statistics("true", initialError, (rawError-goal)));
                 return 1;
             }
             ++statisticsNbInnerIterations;
@@ -687,7 +687,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         ++statisticNbIterations;
     }
 
-    if(verbose) std::cout << statistics("false", initialError, (newError-goal));
+    log_msg("{}", statistics("false", initialError, (newError-goal)));
     return 1;
 #endif
 }

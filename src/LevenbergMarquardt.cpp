@@ -4,7 +4,7 @@
 #include <iostream>
 #include <fstream> 
 
-
+#include "utils.h"
 
 ///////////////////////////////////////////////////////////////////////
 /// This function solves a non-linear system. 
@@ -21,13 +21,14 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
   // statistic reset
   statisticNbIterations = statisticsNbInnerIterations = statisticNbJacobianComputations = 0;
   Eigen::VectorXd initialError(error(a)-X);
+  double newError = 0.0;
+  double rawError = initialError.norm();
 
   // Jacobian matrix for 'a'
   Eigen::MatrixXd J(X.size(),a.size());
 
   // compute the jacobian
   levenbergMarquardtJacobian_A(a,J);
-  std::cout << "JacobiCPU:\n" << J << std::endl;
 
   // lambda parameter : decides if LM is a Gauss-Newton method or a gradient descent method.
   // lambda = 1.0e-3 x average of diag(N=J^T.J)  is a typical starting value.
@@ -37,12 +38,14 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
     average += N(i,i);
   double lambda = 1.0e-3 * average/(double)N.rows();
 
+  log_msg("InitError: {:.6g}", rawError);
   // start the iterative process
   for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
   {
     if (iter % 1000 == 0)
     {
-      std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
+      log_msg("Iter: {}/{}", iter, nbMaxIteration);
+      if (iter != 0) log_msg("NewError: {:.6g}", newError);
     }
     // compute the jacobian
     levenbergMarquardtJacobian_A(a,J);
@@ -61,7 +64,6 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
       Eigen::MatrixXd Id(J.transpose()*J);
       Id.setIdentity();
       delta_a = (J.transpose()*J + lambda*Id).jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(J.transpose()*epsilon);
-      //std::cout << "DeltaCPU:\n" << delta_a << std::endl;
       // update parameters
       Eigen::VectorXd a2(a + delta_a);
 
@@ -74,6 +76,7 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
         lambda /= 10.0;
         a = a2;
         accepted = true;
+        newError = epsilon2.norm();
       }else
       {
         lambda *= 10.0;
@@ -83,7 +86,7 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
       // counter
       ++counter;
       if(counter > 100){
-        if(verbose) std::cout << statistics("true",initialError,(error(a)-X));
+        log_msg("{}", statistics("true",initialError,(error(a)-X)));
         return 1;
       }
       ++statisticsNbInnerIterations;
@@ -96,7 +99,7 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
     } // end of all iteration
 
   // statistic
-  if(verbose) std::cout << statistics("false",initialError,(error(a)-X));
+  log_msg("{}", statistics("false",initialError,(error(a)-X)));
 
   return 0;
 }
@@ -150,32 +153,6 @@ bool LevenbergMarquardt::levenbergMarquardtCheckImprovement(const Eigen::VectorX
 
 ///////////////////////////////////////////////////////////////////////
 /// return true if the error has decreased, false if the error has increased
-void LevenbergMarquardt::errorStat(const Eigen::VectorXd &vecError, const Eigen::VectorXd &targetError)const
-{
-  double max = 0.0;
-  double average = 0.0;
-  double mean = 0.0;
-
-  for(unsigned int i=0; i< vecError.size(); ++i)
-    {
-      if(fabs(vecError(i)-targetError(i)) > max) max = fabs(vecError[i]);
-
-      average += fabs(vecError(i)-targetError(i));
-    }
-
-  average = average / vecError.size();
-
-  for(unsigned int i=0; i< vecError.size(); ++i)
-    mean +=  fabs(fabs(vecError(i)-targetError(i))-average);
-
-  mean = mean / vecError.size();
-
-  std::cout << "    max     : " << max << std::endl; 
-  std::cout << "    average : " << average << std::endl; 
-  std::cout << "    mean    : " << mean << std::endl; 
-  std::cout << std::endl; 
-}
-
 
 ///////////////////////////////////////////////////////////////////////
 /// print the minimization statistics

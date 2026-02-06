@@ -128,7 +128,6 @@ protected:
 
     // Printing stats. Need to check if this is needed here or on device
     std::string statistics(const std::string &convergence, const double &initErr, const double &finalErr)const;
-    void errorStat(const Eigen::VectorXd &vecError, const Eigen::VectorXd &targetError) const; 
 
 
     unsigned int statisticNbIterations;
