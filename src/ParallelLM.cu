@@ -149,7 +149,7 @@ void computeResidualsKernel(
 }
 #pragma endregion
 
-#ifdef CUDA_LM_JACOBI
+#ifdef CUDA_LM_HOMOGRAPHIES
 #pragma region Kernels: Homographies
 // Compute Euler angle rotation matrices on GPU
 __device__
@@ -314,10 +314,13 @@ void computeHomographiesKernel(
     deviceMatMul3x3(Knew, temp2, temp3);
     deviceMatMul3x3(HoutInv, temp3, &homographies[imageId * 9]);
 }
+#endif
+
 #pragma endregion
 
 #pragma region Kernels: Jacobian 
 
+#ifdef CUDA_LM_JACOBI
 // Fills one row of the Transposed Jacobian (one column of J)
 // Corresponds to derivatives of all points w.r.t one parameter
 __global__
@@ -579,9 +582,22 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     return 1;
 #else
     // Init Error
+#if defined(CUDA_LM_HOMOGRAPHIES)
+    // Allocate GPU buffers if not present
+    if (!gpuData.d_params) GPU_ERRCHK(cudaMalloc(&gpuData.d_params, params.size() * sizeof(double)));
+    if (!gpuData.d_baseHoms) GPU_ERRCHK(cudaMalloc(&gpuData.d_baseHoms, nbImages * 9 * sizeof(double)));
+    if (!gpuData.d_perturbedParams) GPU_ERRCHK(cudaMalloc(&gpuData.d_perturbedParams, params.size() * sizeof(double)));
+    if (!gpuData.d_perturbedHoms) GPU_ERRCHK(cudaMalloc(&gpuData.d_perturbedHoms, nbImages * 9 * sizeof(double)));
+
+    std::vector<Eigen::Matrix3d> homographies; // Empty for GPU path
+    GPU_ERRCHK(cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice));
+    computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
+    double rawError = computeError(gpuData, homographies, gpuData.d_baseHoms);
+#else
     std::vector<Eigen::Matrix3d> homographies(nbImages);
     computeHomographies(params,homographies);
     double rawError = computeError(gpuData, homographies);
+#endif
     double initialError = rawError - goal;
 
     Eigen::MatrixXd jacobi(1,params.size());
@@ -607,8 +623,14 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         // Error (and jacobi if needed)
         if (iter > 0) {
             computeJacobi(params, jacobi);
+#if defined(CUDA_LM_HOMOGRAPHIES)
+            GPU_ERRCHK(cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice));
+            computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
+            rawError = computeError(gpuData, homographies, gpuData.d_baseHoms);
+#else
             computeHomographies(params,homographies);
             rawError = computeError(gpuData, homographies);
+#endif
         }
         double epsilon = goal - rawError;
 
@@ -627,9 +649,16 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             Eigen::VectorXd newParams(params + delta);
 
             // compute new error vector
+#if defined(CUDA_LM_HOMOGRAPHIES)
+            std::vector<Eigen::Matrix3d> newHomographies;
+            GPU_ERRCHK(cudaMemcpy(gpuData.d_perturbedParams, newParams.data(), newParams.size() * sizeof(double), cudaMemcpyHostToDevice));
+            computeHomographiesGPUDevice(gpuData.d_perturbedParams, gpuData.d_perturbedHoms);
+            newError = computeError(gpuData, newHomographies, gpuData.d_perturbedHoms);
+#else
             std::vector<Eigen::Matrix3d> newHomographies(nbImages);
             computeHomographies(newParams,newHomographies);
             newError = computeError(gpuData, newHomographies);
+#endif
             double epsilon2 = goal-newError;
 
             // compare error
@@ -809,42 +838,10 @@ void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::
 #endif
 }
 #pragma endregion
+#endif
 
+#ifdef CUDA_LM_HOMOGRAPHIES
 #pragma region Homographies Orchestrator
-// GPU-accelerated homography computation (downloads to host -> Wrapper for computeHomographiesGPUDevice)
-void ParallelLM::computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H)
-{
-    double* d_params;
-    cudaMalloc(&d_params, x.size() * sizeof(double));
-    cudaMemcpy(d_params, x.data(), x.size() * sizeof(double), cudaMemcpyHostToDevice);
-    
-    // Allocate space for homographies on GPU
-    double* d_homographies;
-    cudaMalloc(&d_homographies, nbImages * 9 * sizeof(double));
-    
-    // Use GPU-only version
-    computeHomographiesGPUDevice(d_params, d_homographies);
-    
-    // Copy results back
-    std::vector<double> h_homographies(nbImages * 9);
-    cudaMemcpy(h_homographies.data(), d_homographies, nbImages * 9 * sizeof(double), cudaMemcpyDeviceToHost);
-    
-    // Convert to Eigen matrices (stored in row-major on GPU, convert to Eigen format)
-    if(H.size() != nbImages) {
-        H.clear();
-        H.resize(nbImages);
-    }
-    
-    for(int i = 0; i < nbImages; i++) {
-        Eigen::Map<Eigen::Matrix3d> H_map(&h_homographies[i * 9], 3, 3);
-        H[i] = H_map;
-    }
-    
-    // Cleanup
-    cudaFree(d_params);
-    cudaFree(d_homographies);
-}
-
 // GPU-only homography computation (keeps results on device)
 // Used during optimization loop where we need homographies to stay on GPU
 void ParallelLM::computeHomographiesGPUDevice(double* d_params, double* d_homographies)

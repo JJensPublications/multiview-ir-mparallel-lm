@@ -1,8 +1,9 @@
 #ifndef ParallelLM_h
 #define ParallelLM_h
 
-//#define CUDA_LM_JACOBI
-//#define CUDA_LM_SOLVE
+#define CUDA_LM_HOMOGRAPHIES    // Can be turned on independently
+//#define CUDA_LM_JACOBI        // Can only be turned on if CUDA_LM_HOMOGRAPHIES is on, as it relies on the GPU homography computation
+//#define CUDA_LM_SOLVE         // Can only be turned on if CUDA_LM_JACOBI and CUDA_LM_HOMOGRAPHIES are on, as it relies on the GPU Jacobian computation
 
 #pragma once
 #include <Eigen/Dense>
@@ -105,7 +106,7 @@ protected:
 #endif
     
     void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
-#ifdef CUDA_LM_JACOBI
+#ifdef CUDA_LM_HOMOGRAPHIES
     void computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H);
     void computeHomographiesGPUDevice(double* d_params, double* d_homographies);
 #endif
