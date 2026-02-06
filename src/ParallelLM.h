@@ -2,9 +2,14 @@
 #define ParallelLM_h
 
 #define CUDA_LM_ERROR
+#define CUDA_LM_SOLVE
 
 #pragma once
 #include <Eigen/Dense>
+
+#ifdef CUDA_LM_SOLVE
+#include <cusolverDn.h>
+#endif
 
 struct GpuOptimizationData {
     const std::vector<Eigen::MatrixXd> stored_correspondences;
@@ -33,6 +38,15 @@ struct GpuOptimizationData {
     double *d_Residuals = nullptr; // M_points
     double *d_JtJ = nullptr;       // N_params * N_params
     double *d_Jtr = nullptr;       // N_params
+
+#ifdef CUDA_LM_SOLVE
+    cusolverDnHandle_t solverHandle = nullptr;
+    double* d_systemMatrix = nullptr; // NxN workspace
+    double* d_delta = nullptr;        // N solution
+    int* d_solverInfo = nullptr;
+    void* d_solverWork = nullptr;
+    size_t solverWorkSize = 0;
+#endif
 
     int pointBlocks = 0;  // Cached for Jacobian computation
     
@@ -81,6 +95,10 @@ protected:
     void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
     void computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H);
     void computeHomographiesGPUDevice(double* d_params, double* d_homographies);
+
+#ifdef CUDA_LM_SOLVE
+    void solveSystemGPU(int paramSize, double lambda);
+#endif
 
     void computeKR(const Eigen::VectorXd &x, 
              std::vector<Eigen::Matrix3d> &Koriginal,

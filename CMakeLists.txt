@@ -81,5 +81,5 @@ include_directories(
 )
 
 # specify the dependencies  // important for make install
-target_link_libraries(imageRectification cuda cudart)
+target_link_libraries(imageRectification cuda cudart cusolver)
 target_link_libraries(imageRectification ${OpenCV_LIBS})

@@ -6,6 +6,16 @@
 
 #include "../common/utils_cuda.h"
 
+#ifdef CUDA_LM_SOLVE
+#define CUSOLVER_CHECK(call) \
+    do { \
+        cusolverStatus_t err = call; \
+        if (err != CUSOLVER_STATUS_SUCCESS) { \
+            printf("CUSOLVER error at %s:%d\n", __FILE__, __LINE__); \
+        } \
+    } while (0)
+#endif
+
 #pragma region GPU Upload
 void GpuOptimizationData::uploadCorrespondences(const std::vector<Eigen::MatrixXd>& correspondences) {
     nbPoints = correspondences[0].rows();
@@ -70,6 +80,26 @@ void GpuOptimizationData::allocateJacobianBuffers(int nbImagesParam, int nbPoint
     cudaMalloc(&d_JtJ, N * N * sizeof(double));
     cudaMalloc(&d_Jtr, N * sizeof(double));
     
+#ifdef CUDA_LM_SOLVE
+    if(!solverHandle) {
+        CUSOLVER_CHECK(cusolverDnCreate(&solverHandle));
+        cudaMalloc(&d_systemMatrix, N * N * sizeof(double));
+        cudaMalloc(&d_delta, N * sizeof(double));
+        cudaMalloc(&d_solverInfo, sizeof(int));
+        
+        // Query workspace size for POTRF (Cholesky)
+        int Lwork = 0;
+        int N_int = (int)N;
+        CUSOLVER_CHECK(cusolverDnDpotrf_bufferSize(
+            solverHandle, CUBLAS_FILL_MODE_LOWER, N_int, 
+            d_systemMatrix, N_int, &Lwork));
+        
+        solverWorkSize = Lwork * sizeof(double); // usually returned in element count for this API, double check docs. 
+        // Docs say: Lwork is number of elements.
+        cudaMalloc(&d_solverWork, solverWorkSize);
+    }
+#endif
+
     // Allocate batched buffers (4 parallel streams)
     for(int i = 0; i < BATCH_SIZE; i++) {
         cudaMalloc(&d_perturbedParams_batch[i], nbImagesParam * 4 * sizeof(double));
@@ -107,6 +137,14 @@ GpuOptimizationData::~GpuOptimizationData() {
     if(d_JtJ) cudaFree(d_JtJ);
     if(d_Jtr) cudaFree(d_Jtr);
 
+#ifdef CUDA_LM_SOLVE
+    if(solverHandle) cusolverDnDestroy(solverHandle);
+    if(d_systemMatrix) cudaFree(d_systemMatrix);
+    if(d_delta) cudaFree(d_delta);
+    if(d_solverInfo) cudaFree(d_solverInfo);
+    if(d_solverWork) cudaFree(d_solverWork);
+#endif
+
     // Free batched buffers
     for(int i = 0; i < BATCH_SIZE; i++) {
         if(d_perturbedParams_batch[i]) cudaFree(d_perturbedParams_batch[i]);
@@ -114,6 +152,51 @@ GpuOptimizationData::~GpuOptimizationData() {
         if(d_blockResults_batch[i]) cudaFree(d_blockResults_batch[i]);
     }
 }
+#pragma endregion
+
+#pragma region Kernels: Solver Helper
+#ifdef CUDA_LM_SOLVE
+__global__ void addLambdaAndCopyKernel(
+    const double* __restrict__ srcJtJ, 
+    double* __restrict__ dstJtJ, 
+    int N, 
+    double lambda) 
+{
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if (row < N && col < N) {
+        double val = srcJtJ[row * N + col];
+        if (row == col) {
+            val += lambda;
+        }
+        dstJtJ[row * N + col] = val; // Store roughly as is (Upper/Lower agnostic since symmetric)
+    }
+}
+
+__global__ void prepareRHSKernel(
+    const double* __restrict__ srcGradient,
+    double* __restrict__ dstRHS,
+    int N)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < N) {
+        dstRHS[idx] = -srcGradient[idx];
+    }
+}
+
+__global__ void updateParamsKernel(
+    const double* __restrict__ currentParams,
+    const double* __restrict__ delta,
+    double* __restrict__ newParams,
+    int N)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < N) {
+        newParams[idx] = currentParams[idx] + delta[idx];
+    }
+}
+#endif
 #pragma endregion
 
 #pragma region Kernels: Error/Residuals
@@ -495,6 +578,11 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     // This MUST run before computeError(empty) because it initializes d_baseHoms
     computeJtJAndGradientGPU(params, JtJ, Jtr);
 
+#ifdef CUDA_LM_SOLVE
+    // Manually download JtJ for lambda initialization (skipped in computeJtJAndGradientGPU)
+    GPU_ERRCHK(cudaMemcpy(JtJ.data(), gpuData.d_JtJ, params.size() * params.size() * sizeof(double), cudaMemcpyDeviceToHost));
+#endif
+
     // Initial Error
     // TODO figure out this d_baseHoms
     std::vector<Eigen::Matrix3d> emptyHomographies;
@@ -525,6 +613,59 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             rawError = computeError(gpuData, emptyHomographies);
         }
         
+#ifdef CUDA_LM_SOLVE
+        // GPU Side Solving (Keep data on GPU)
+        unsigned int counter = 0;
+        bool accepted = false;
+        do {
+             // 1. Solve on GPU -> result in gpuData.d_delta
+             solveSystemGPU(params.size(), lambda);
+             
+             // 2. Update parameters on GPU: d_perturbedParams = d_params + d_delta
+             int threads = 256;
+             int blocks = (params.size() + 255)/threads;
+             updateParamsKernel<<<blocks, threads>>>(
+                 gpuData.d_params, 
+                 gpuData.d_delta, 
+                 gpuData.d_perturbedParams, 
+                 params.size()
+             );
+             GPU_ERRCHK(cudaPeekAtLastError());
+             
+             // 3. Compute Homographies from perturbed
+             computeHomographiesGPUDevice(gpuData.d_perturbedParams, gpuData.d_perturbedHoms);
+             
+             // 4. Error check (GPU accelerated)
+             newError = computeError(gpuData, emptyHomographies, gpuData.d_perturbedHoms);
+             
+             // 5. Evaluate
+             if(newError < rawError) 
+             {
+                 lambda /= 10.0;
+                 
+                 // Promote Trial to Accepted
+                 cudaMemcpy(gpuData.d_params, gpuData.d_perturbedParams, params.size() * sizeof(double), cudaMemcpyDeviceToDevice);
+                 cudaMemcpy(gpuData.d_baseHoms, gpuData.d_perturbedHoms, nbImages * 9 * sizeof(double), cudaMemcpyDeviceToDevice);
+                 
+                 // Sync Back to Host Params (Needed for outer loop JtJ check or result return)
+                 cudaMemcpy(params.data(), gpuData.d_params, params.size() * sizeof(double), cudaMemcpyDeviceToHost);
+                 accepted = true;
+             }
+             else 
+             {
+                 lambda *= 10.0;
+                 accepted = false;
+             }
+             
+             ++counter;
+             if(counter > 100){
+                if(verbose) std::cout << statistics("true", initialError, (rawError-goal));
+                return 1;
+            }
+            ++statisticsNbInnerIterations;
+            
+        } while(accepted == false);
+#else
         // Normal Equations: (JtJ + lambda*I) * delta = -Jtr
         Eigen::VectorXd stepRHS = -Jtr;
 
@@ -574,6 +715,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             ++statisticsNbInnerIterations;
 
         }while(accepted == false); // end of an iteration
+#endif
 
         ++statisticNbIterations;
     }
@@ -583,7 +725,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 }
 #pragma endregion
 
-#pragma region Host Error
+#pragma region Error Orchestrator
 double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies, double* d_overrideHomographies)
 {
     double lambda = 0.01;
@@ -750,14 +892,16 @@ void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::
     GPU_ERRCHK(cudaPeekAtLastError());
 
     // 5. Download Results
+#ifndef CUDA_LM_SOLVE
     GPU_ERRCHK(cudaDeviceSynchronize()); // Wait for JtJ/Grad
     
     cudaMemcpy(JtJ.data(), gpuData.d_JtJ, params.size() * params.size() * sizeof(double), cudaMemcpyDeviceToHost);
     cudaMemcpy(Jtr.data(), gpuData.d_Jtr, params.size() * sizeof(double), cudaMemcpyDeviceToHost);
+#endif
 }
 #pragma endregion
 
-#pragma region Host Homographies Orchestrator
+#pragma region Homographies Orchestrator
 // GPU-accelerated homography computation (downloads to host -> Wrapper for computeHomographiesGPUDevice)
 void ParallelLM::computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H)
 {
@@ -816,6 +960,53 @@ void ParallelLM::computeHomographiesGPUDevice(double* d_params, double* d_homogr
     GPU_ERRCHK(cudaPeekAtLastError());
     GPU_ERRCHK(cudaDeviceSynchronize());
 }
+#pragma endregion
+
+#pragma region GPU Solver
+#ifdef CUDA_LM_SOLVE
+void ParallelLM::solveSystemGPU(int paramSize, double lambda)
+{
+    // 1. Prepare (JtJ + lambda) in d_systemMatrix
+    dim3 block(16, 16);
+    dim3 grid((paramSize + 15)/16, (paramSize + 15)/16);
+    
+    addLambdaAndCopyKernel<<<grid, block>>>(gpuData.d_JtJ, gpuData.d_systemMatrix, paramSize, lambda);
+    
+    // 2. Prepare RHS (-g) in d_delta (which will be overwritten by solution)
+    int threads = 256;
+    int blocks = (paramSize + 255)/256;
+    prepareRHSKernel<<<blocks, threads>>>(gpuData.d_Jtr, gpuData.d_delta, paramSize);
+    
+    GPU_ERRCHK(cudaPeekAtLastError());
+    
+    // 3. Cholesky Factorization (POTRF)
+    // d_systemMatrix replaced by L
+    CUSOLVER_CHECK(cusolverDnDpotrf(
+        gpuData.solverHandle, 
+        CUBLAS_FILL_MODE_LOWER, 
+        paramSize, 
+        gpuData.d_systemMatrix, 
+        paramSize, 
+        (double*)gpuData.d_solverWork, 
+        (int)(gpuData.solverWorkSize / sizeof(double)), 
+        gpuData.d_solverInfo
+    ));
+    
+    // 4. Solve (POTRS)
+    // solves A*X = B. B is d_delta. Result X overwrites B.
+    CUSOLVER_CHECK(cusolverDnDpotrs(
+        gpuData.solverHandle, 
+        CUBLAS_FILL_MODE_LOWER, 
+        paramSize, 
+        1, /* mrhs */
+        gpuData.d_systemMatrix, 
+        paramSize, 
+        gpuData.d_delta, 
+        paramSize, 
+        gpuData.d_solverInfo
+    ));
+}
+#endif
 #pragma endregion
 
 #pragma region Stats
