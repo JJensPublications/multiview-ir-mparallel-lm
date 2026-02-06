@@ -59,6 +59,16 @@ void GpuOptimizationData::allocateJacobianBuffers(int nbImagesParam, int nbPoint
     
     // Allocate result buffer
     cudaMalloc(&d_blockResults, pointBlocks * sizeof(double));
+
+    // Allocate Full Jacobian / Hessian buffers
+    // N = nbImagesParam * 4
+    // M = nbPointsParam
+    size_t N = nbImagesParam * 4;
+    size_t M = nbPointsParam;
+    cudaMalloc(&d_JacobianT, N * M * sizeof(double));
+    cudaMalloc(&d_Residuals, M * sizeof(double));
+    cudaMalloc(&d_JtJ, N * N * sizeof(double));
+    cudaMalloc(&d_Jtr, N * sizeof(double));
     
     // Allocate batched buffers (4 parallel streams)
     for(int i = 0; i < BATCH_SIZE; i++) {
@@ -92,6 +102,11 @@ GpuOptimizationData::~GpuOptimizationData() {
     if(d_perturbedHoms) cudaFree(d_perturbedHoms);
     if(d_blockResults) cudaFree(d_blockResults);
     
+    if(d_JacobianT) cudaFree(d_JacobianT);
+    if(d_Residuals) cudaFree(d_Residuals);
+    if(d_JtJ) cudaFree(d_JtJ);
+    if(d_Jtr) cudaFree(d_Jtr);
+
     // Free batched buffers
     for(int i = 0; i < BATCH_SIZE; i++) {
         if(d_perturbedParams_batch[i]) cudaFree(d_perturbedParams_batch[i]);
@@ -101,7 +116,57 @@ GpuOptimizationData::~GpuOptimizationData() {
 }
 #pragma endregion
 
-#pragma region Kernels: Error
+#pragma region Kernels: Error/Residuals
+__device__
+double computePointSqError(
+    const double* pointsX,
+    const double* pointsY,
+    const double* homographies,
+    int nbImages,
+    int pointIdx,
+    double lambda)
+{
+    double x_sum = 0.0;
+    double y_sum = 0.0;
+    int pointOffset = pointIdx * nbImages;
+
+    // Pass 1: Averages
+    for (int j = 0; j < nbImages; ++j) {
+        double x = pointsX[pointOffset + j];
+        double y = pointsY[pointOffset + j];
+        
+        const double* H = &homographies[j * 9];
+        
+        double wz = H[6]*x + H[7]*y + H[8];
+        double wx = (H[0]*x + H[1]*y + H[2]) / wz;
+        double wy = (H[3]*x + H[4]*y + H[5]) / wz;
+
+        x_sum += wx;
+        y_sum += wy;
+    }
+
+    double x_avg = x_sum / (double)nbImages;
+    double y_avg = y_sum / (double)nbImages;
+
+    // Pass 2: Squared Error
+    double point_error = 0.0;
+    for (int j = 0; j < nbImages; ++j) {
+        double x = pointsX[pointOffset + j];
+        double y = pointsY[pointOffset + j];
+        
+        const double* H = &homographies[j * 9];
+
+        double wz = H[6]*x + H[7]*y + H[8];
+        double wx = (H[0]*x + H[1]*y + H[2]) / wz;
+        double wy = (H[3]*x + H[4]*y + H[5]) / wz;
+
+        double dx = x_avg - wx;
+        double dy = y_avg - wy;
+        point_error += (lambda * dx * dx) + (dy * dy);
+    }
+    return point_error;
+}
+
 __global__
 void computeErrorKernel(
     const double* __restrict__ pointsX, 
@@ -113,65 +178,39 @@ void computeErrorKernel(
     double lambda) 
 {
     extern __shared__ double s_homs[];
-    // Cooperative loading of H into shared memory
     for (int t = threadIdx.x; t < nbImages * 9; t += blockDim.x) {
         s_homs[t] = homographies[t];
     }
     __syncthreads();
 
-    // Each thread handles one correspondence point 'i'
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nbPoints) return;
 
-    double x_sum = 0.0;
-    double y_sum = 0.0;
+    partialErrors[i] = computePointSqError(pointsX, pointsY, s_homs, nbImages, i, lambda);
+}
 
-    // Offset to the start of this point's data
-    int pointOffset = i * nbImages;
-
-    // Image pass 1: Transform points and calculate averages
-    for (int j = 0; j < nbImages; ++j) {
-        double x = pointsX[pointOffset + j];
-        double y = pointsY[pointOffset + j];
-        
-        // Homography matrix H for image j (stored Column-Major)
-        // [H0 H1 H2]
-        // [H3 H4 H5]
-        // [H6 H7 H8]
-        const double* H = &s_homs[j * 9];
-        
-        // Replaces homographies[j] * tmp
-        // z is always 1
-        double wz = H[6]*x + H[7]*y + H[8];
-        double wx = (H[0]*x + H[1]*y + H[2]) / wz; // Note: Eigen indices
-        double wy = (H[3]*x + H[4]*y + H[5]) / wz;
-
-        x_sum += wx;
-        y_sum += wy;
+__global__
+void computeResidualsKernel(
+    const double* __restrict__ pointsX, 
+    const double* __restrict__ pointsY,
+    const double* __restrict__ homographies,
+    double* __restrict__ residuals,
+    int nbImages, 
+    int nbPoints, 
+    double lambda) 
+{
+    extern __shared__ double s_homs[];
+    for (int t = threadIdx.x; t < nbImages * 9; t += blockDim.x) {
+        s_homs[t] = homographies[t];
     }
+    __syncthreads();
 
-    double x_avg = x_sum / (double)nbImages;
-    double y_avg = y_sum / (double)nbImages;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nbPoints) return;
 
-    // Pass 2: Calculate squared differences
-    // TODO repeating this calculation. Might want to store or smth
-    double point_error = 0.0;
-    for (int j = 0; j < nbImages; ++j) {
-        double x = pointsX[pointOffset + j];
-        double y = pointsY[pointOffset + j];
-        
-        const double* H = &s_homs[j * 9];
-
-        double wz = H[6]*x + H[7]*y + H[8];
-        double wx = (H[0]*x + H[1]*y + H[2]) / wz;
-        double wy = (H[3]*x + H[4]*y + H[5]) / wz;
-
-        double dx = x_avg - wx;
-        double dy = y_avg - wy;
-        point_error += (lambda * dx * dx) + (dy * dy);
-    }
-
-    partialErrors[i] = point_error;
+    // Residual r = sqrt(Error)
+    double sqErr = computePointSqError(pointsX, pointsY, s_homs, nbImages, i, lambda);
+    residuals[i] = sqrt(max(1e-20, sqErr)); // Avoid sqrt(0)
 }
 #pragma endregion
 
@@ -342,31 +381,25 @@ void computeHomographiesKernel(
 #pragma endregion
 
 #pragma region Kernels: Jacobian 
-// Compute error for a specific perturbation direction
-// One block processes all points and sums the jacobian derivative
+
+// Fills one row of the Transposed Jacobian (one column of J)
+// Corresponds to derivatives of all points w.r.t one parameter
 __global__
-void jacobianKernel(
+void computeJacobianColumnKernel(
     const double* __restrict__ pointsX,
     const double* __restrict__ pointsY,
-    const double* __restrict__ baseParams,
     const double* __restrict__ baseHomographies,
     const double* __restrict__ perturbedHomographies,
-    double* __restrict__ jacobianResult,  // Single value output (summed derivative)
-    const double* __restrict__ imageWidths,
-    const double* __restrict__ imageHeights,
+    double* __restrict__ jacobianT, // N_params * nbPoints
     int nbImages,
     int nbPoints,
-    int paramIndex,
+    int paramIdx,
     double delta,
     double lambda)
 {
     extern __shared__ double s_data[];
-    
-    // Shared memory layout:
-    // [baseHoms: nbImages*9] [perturbedHoms: nbImages*9] [derivSum: blockDim.x]
     double* s_baseHoms = s_data;
     double* s_perturbedHoms = s_data + nbImages * 9;
-    double* s_derivSum = s_data + nbImages * 18;
     
     // Cooperative loading of homographies
     for(int t = threadIdx.x; t < nbImages * 9; t += blockDim.x) {
@@ -375,111 +408,77 @@ void jacobianKernel(
     }
     __syncthreads();
     
-    // Each thread processes one point and accumulates the derivative
     int pointIdx = blockIdx.x * blockDim.x + threadIdx.x;
-    double threadDerivSum = 0.0;
+    if(pointIdx >= nbPoints) return;
+
+    // Compute derivative of residual = sqrt(Err)
+    double baseErr = computePointSqError(pointsX, pointsY, s_baseHoms, nbImages, pointIdx, lambda);
+    double pertErr = computePointSqError(pointsX, pointsY, s_perturbedHoms, nbImages, pointIdx, lambda);
     
-    if(pointIdx < nbPoints) {
-        int pointOffset = pointIdx * nbImages;
-        
-        // Compute error with base parameters
-        // TODO this is largely duplicated from error kernel refactor?
-        double baseError = 0.0;
-        {
-            double x_sum = 0.0, y_sum = 0.0;
-            for(int j = 0; j < nbImages; j++) {
-                double x = pointsX[pointOffset + j];
-                double y = pointsY[pointOffset + j];
-                const double* H = &s_baseHoms[j * 9];
-                
-                double wz = H[6]*x + H[7]*y + H[8];
-                double wx = (H[0]*x + H[1]*y + H[2]) / wz;
-                double wy = (H[3]*x + H[4]*y + H[5]) / wz;
-                
-                x_sum += wx;
-                y_sum += wy;
-            }
-            
-            double x_avg = x_sum / (double)nbImages;
-            double y_avg = y_sum / (double)nbImages;
-            
-            for(int j = 0; j < nbImages; j++) {
-                double x = pointsX[pointOffset + j];
-                double y = pointsY[pointOffset + j];
-                const double* H = &s_baseHoms[j * 9];
-                
-                double wz = H[6]*x + H[7]*y + H[8];
-                double wx = (H[0]*x + H[1]*y + H[2]) / wz;
-                double wy = (H[3]*x + H[4]*y + H[5]) / wz;
-                
-                double dx = x_avg - wx;
-                double dy = y_avg - wy;
-                baseError += lambda * dx * dx + dy * dy;  // Match MultiRectification.cpp error formula
-            }
-        }
-        
-        // Compute error with perturbed parameters
-        // TODO see above.
-        double perturbedError = 0.0;
-        {
-            double x_sum = 0.0, y_sum = 0.0;
-            for(int j = 0; j < nbImages; j++) {
-                double x = pointsX[pointOffset + j];
-                double y = pointsY[pointOffset + j];
-                const double* H = &s_perturbedHoms[j * 9];
-                
-                double wz = H[6]*x + H[7]*y + H[8];
-                double wx = (H[0]*x + H[1]*y + H[2]) / wz;
-                double wy = (H[3]*x + H[4]*y + H[5]) / wz;
-                
-                x_sum += wx;
-                y_sum += wy;
-            }
-            
-            double x_avg = x_sum / (double)nbImages;
-            double y_avg = y_sum / (double)nbImages;
-            
-            for(int j = 0; j < nbImages; j++) {
-                double x = pointsX[pointOffset + j];
-                double y = pointsY[pointOffset + j];
-                const double* H = &s_perturbedHoms[j * 9];
-                
-                double wz = H[6]*x + H[7]*y + H[8];
-                double wx = (H[0]*x + H[1]*y + H[2]) / wz;
-                double wy = (H[3]*x + H[4]*y + H[5]) / wz;
-                
-                double dx = x_avg - wx;
-                double dy = y_avg - wy;
-                perturbedError += lambda * dx * dx + dy * dy;  // Match MultiRectification.cpp error formula
-            }
-        }
-        
-        // Compute derivative: (f(x+delta) - f(x)) / delta
-        threadDerivSum = (perturbedError - baseError) / delta;
-    }
+    double r_base = sqrt(max(1e-20, baseErr));
+    double r_pert = sqrt(max(1e-20, pertErr));
     
-    // Store in shared memory
-    s_derivSum[threadIdx.x] = threadDerivSum;
-    __syncthreads();
+    double deriv = (r_pert - r_base) / delta;
     
-    // Reduce across block
-    for(int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if(threadIdx.x < stride) {
-            s_derivSum[threadIdx.x] += s_derivSum[threadIdx.x + stride];
-        }
-        __syncthreads();
-    }
-    
-    // Thread 0 writes the final sum
-    if(threadIdx.x == 0) {
-        jacobianResult[blockIdx.x] = s_derivSum[0];
-    }
+    // Store in Transposed Jacobian (Row = paramIdx)
+    // Layout: paramIdx * nbPoints + pointIdx
+    jacobianT[paramIdx * nbPoints + pointIdx] = deriv;
 }
+
+// Computes J^T * J
+// Grid: N_params x N_params
+// Each thread computes dot product of two rows of JacobianT
+__global__
+void computeJtJKernel(
+    const double* __restrict__ jacobianT,
+    double* __restrict__ JtJ,
+    int nbParams,
+    int nbPoints)
+{
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if(row >= nbParams || col >= nbParams) return;
+    
+    // Dot product of row 'row' and row 'col' of jacobianT
+    // Both have length nbPoints
+    double sum = 0.0;
+    const double* rowPtr = &jacobianT[row * nbPoints];
+    const double* colPtr = &jacobianT[col * nbPoints];
+    
+    for(int k = 0; k < nbPoints; k++) {
+        sum += rowPtr[k] * colPtr[k];
+    }
+    
+    JtJ[row * nbParams + col] = sum;
+}
+
+// Computes J^T * r
+// Grid: N_params x 1
+__global__
+void computeGradientKernel(
+    const double* __restrict__ jacobianT,
+    const double* __restrict__ residuals,
+    double* __restrict__ Jtr,
+    int nbParams,
+    int nbPoints)
+{
+    int paramIdx = blockIdx.x * blockDim.x + threadIdx.x;
+    if(paramIdx >= nbParams) return;
+    
+    double sum = 0.0;
+    const double* rowPtr = &jacobianT[paramIdx * nbPoints];
+    
+    for(int k = 0; k < nbPoints; k++) {
+        sum += rowPtr[k] * residuals[k];
+    }
+    
+    Jtr[paramIdx] = sum;
+}
+
 #pragma endregion
 
 #pragma region Host Orchestrator
-// TODO add toggle for GPU homographies - Is this even logical? Bc we have so much GPU data transfer
-// Maaaybe a toggle for parallel Jacobi and parallel error and properly separate everything there
 int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsigned int nbMaxIteration, const bool statVerbose)
 {
     verbose = statVerbose;
@@ -488,79 +487,85 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     // Upload to GPUMem
     gpuData.uploadCorrespondences(correspondences);
 
-    // === COMPUTE INITIAL HOMOGRAPHIES AND JACOBIAN ON GPU ===
-    Eigen::MatrixXd jacobi(1,params.size());
-    computeJacobiGPU(params, jacobi);
-    
-    // Compute error from the Jacobian computation (uses gpuData.d_baseHoms)
-    std::vector<Eigen::Matrix3d> emptyHomographies;  // Will use d_homographies from GPU
-    double rawError = computeError(gpuData, emptyHomographies);
+    // Prepare buffers
+    Eigen::MatrixXd JtJ(params.size(), params.size());
+    Eigen::VectorXd Jtr(params.size());
+
+    // Compute JtJ and Jtr initially (Allocates buffers and computes d_baseHoms)
+    // This MUST run before computeError(empty) because it initializes d_baseHoms
+    computeJtJAndGradientGPU(params, JtJ, Jtr);
+
+    // Initial Error
+    // TODO figure out this d_baseHoms
+    std::vector<Eigen::Matrix3d> emptyHomographies;
+    double rawError = computeError(gpuData, emptyHomographies); // Uses d_baseHoms
     double initialError = rawError - goal;
 
-    // TODO2 This seems... odd - we need to do N later again. Maybe parallel?
-    Eigen::MatrixXd N(jacobi.transpose()*jacobi);
+    // Initialize lambda
+    // lambda = 1.0e-3 * mean(diag(JtJ));
     double average = 0.0;
-    for(unsigned int i=0; i<N.rows(); ++i)
-        average += N(i,i);
-    double lambda = 1.0e-3 * average/(double)N.rows();
+    for(unsigned int i=0; i<JtJ.rows(); ++i)
+        average += JtJ(i,i);
+    double lambda = 1.0e-3 * average/(double)JtJ.rows();
 
     double newError = 0;
     std::cout << "InitError: " << rawError  << std::endl;
+    
     for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
     {
-        if (iter % 1000 == 0)
+        if (iter % 1000 == 0 && verbose)
         {
             std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
-            if (iter != 0) { std::cout << "NewError: " << newError  << std::endl; }
+            if (iter != 0) std::cout << "NewError: " << newError  << std::endl;
         }
 
-        // Jacobian computation happens ONCE per outer iteration, not per lambda adjustment
+        // Recompute Jacobian/Gradient if we accepted a step
         if (iter > 0) {
-            computeJacobiGPU(params, jacobi);
+            computeJtJAndGradientGPU(params, JtJ, Jtr);
             rawError = computeError(gpuData, emptyHomographies);
         }
-        double epsilon = goal - rawError;
+        
+        // Normal Equations: (JtJ + lambda*I) * delta = -Jtr
+        Eigen::VectorXd stepRHS = -Jtr;
 
-        // iteration to update lambda if not adapted
+        // iteration to update lambda 
         unsigned int counter = 0;
-        bool accepted = false; // true if an iteration makes improvement
+        bool accepted = false;
         do{
-            // find delta using CURRENT jacobian
-            // This jacobian stays constant during lambda adjustments
-            Eigen::VectorXd delta(params.size());
-            Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
+            Eigen::MatrixXd Id(params.size(), params.size());
             Id.setIdentity();
-            delta = (jacobi.transpose()*jacobi + lambda*Id).jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(jacobi.transpose()*epsilon);
+            
+            // Solve (H + lambda*I) * delta = -g
+            Eigen::VectorXd delta = (JtJ + lambda*Id).ldlt().solve(stepRHS);
 
-            // update parameters
-            Eigen::VectorXd newParams(params + delta);
+            // Update parameters
+            Eigen::VectorXd newParams = params + delta;
 
-            // Compute error ONLY - we do NOT recompute jacobian for lambda adjustment
-            // Use d_perturbedParams as trial buffer (d_params stays as current accepted state)
+            // Compute new error (only need error, not Jacobian)
+            // Use d_perturbedParams as trial buffer
             cudaMemcpy(gpuData.d_perturbedParams, newParams.data(), newParams.size() * sizeof(double), cudaMemcpyHostToDevice);
             computeHomographiesGPUDevice(gpuData.d_perturbedParams, gpuData.d_perturbedHoms);
             
-            // Copy trial homographies to evaluation buffer
-            cudaMemcpy(gpuData.d_baseHoms, gpuData.d_perturbedHoms, nbImages * 9 * sizeof(double), cudaMemcpyDeviceToDevice);
-            newError = computeError(gpuData, emptyHomographies);
-            double epsilon2 = goal - newError;
-
-            // compare error
-            if(epsilon2 * epsilon2 < epsilon * epsilon) // if better
+            // Check error of trial step
+            // Pass d_perturbedHoms to override usage of d_baseHoms
+            newError = computeError(gpuData, emptyHomographies, gpuData.d_perturbedHoms);
+            
+            // Check improvement
+            if(newError < rawError) 
             {
                 lambda /= 10.0;
-                // Accept: promote trial to current using fast D2D copy
-                cudaMemcpy(gpuData.d_params, gpuData.d_perturbedParams, newParams.size() * sizeof(double), cudaMemcpyDeviceToDevice);
                 params = newParams;
+                // Update GPU base params
+                cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
+                // Update GPU base homographies
+                cudaMemcpy(gpuData.d_baseHoms, gpuData.d_perturbedHoms, nbImages * 9 * sizeof(double), cudaMemcpyDeviceToDevice);
                 accepted = true;
-                // The jacobian will be recomputed at the start of next iteration
             }else
             {
                 lambda *= 10.0;
                 accepted = false;
             }
 
-            // counter
             ++counter;
             if(counter > 100){
                 if(verbose) std::cout << statistics("true", initialError, (rawError-goal));
@@ -574,22 +579,21 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     }
 
     if(verbose) std::cout << statistics("false", initialError, (newError-goal));
-
     return 1;
 }
 #pragma endregion
 
 #pragma region Host Error
-double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies)
+double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies, double* d_overrideHomographies)
 {
     double lambda = 0.01;
     #ifdef CUDA_LM_ERROR
 
-    // If homographies provided, upload them; otherwise use existing GPU homographies
+    // If homographies provided (CPU vector), upload them
     if(!homographies.empty()) {
         // If homographies buffer not allocated, allocate it
         if(!data.d_homographies) {
-            cudaMalloc(&data.d_homographies, data.nbImages * 9 * sizeof(double));
+            GPU_ERRCHK(cudaMalloc(&data.d_homographies, data.nbImages * 9 * sizeof(double)));
         }
         
         std::vector<double> h_homs;
@@ -597,14 +601,21 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
             Eigen::Matrix3d H_col = H.transpose();
             for(int i=0; i<9; ++i) h_homs.push_back(H_col.data()[i]);
         }
-        cudaMemcpy(data.d_homographies, h_homs.data(), h_homs.size() * sizeof(double), cudaMemcpyHostToDevice);
+        GPU_ERRCHK(cudaMemcpy(data.d_homographies, h_homs.data(), h_homs.size() * sizeof(double), cudaMemcpyHostToDevice));
     } else {
-        // Use homographies computed in computeJacobiGPU (stored in d_baseHoms)
-        // Copy d_baseHoms to d_homographies for error computation
+        // Use GPU resident homographies.
+        // If d_overrideHomographies provided, use that (e.g. trial step)
+        // Else use d_baseHoms (accepted step)
+        double* sourceHoms = d_overrideHomographies ? d_overrideHomographies : data.d_baseHoms;
+        
         if(!data.d_homographies) {
-            cudaMalloc(&data.d_homographies, data.nbImages * 9 * sizeof(double));
+            GPU_ERRCHK(cudaMalloc(&data.d_homographies, data.nbImages * 9 * sizeof(double)));
         }
-        cudaMemcpy(data.d_homographies, data.d_baseHoms, data.nbImages * 9 * sizeof(double), cudaMemcpyDeviceToDevice);
+        
+        // Copy to d_homographies used by kernel
+        // Note: d_baseHoms or d_perturbedHoms might ALREADY be the same pointer if we managed it differently,
+        // but here we copy to the dedicated 'd_homographies' buffer to be safe/consistent.
+        GPU_ERRCHK(cudaMemcpy(data.d_homographies, sourceHoms, data.nbImages * 9 * sizeof(double), cudaMemcpyDeviceToDevice));
     }
 
     int threadsPerBlock = 256;
@@ -657,101 +668,92 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
 }
 #pragma endregion
 
-#pragma region Jacobian Orchestrator
-// GPU-accelerated Jacobian computation
-void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi)
+#pragma region Jacobian/Hessian Orchestrator
+void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr)
 {
     ++statisticNbJacobianComputations;
-    
     double lambda = 0.01;
     
-    // Allocate Jacobian buffers if not already done (that check is in gpuData.allocateJacobianBuffers)
     int pointThreadsPerBlock = 256;
     gpuData.allocateJacobianBuffers(nbImages, gpuData.nbPoints, pointThreadsPerBlock);
     
-    // Parameters (once per jacobian)
+    // Upload params
     cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
     
-    // Compute base homographies on GPU
+    // 1. Compute Base Homographies
     computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
     
-    // Create local streams for batched processing
-    cudaStream_t streams[gpuData.BATCH_SIZE];
-    for(int i = 0; i < gpuData.BATCH_SIZE; i++) {
-        cudaStreamCreate(&streams[i]);
-    }
+    // 2. Compute Base Residuals (for Gradient)
+    int blocks = (gpuData.nbPoints + pointThreadsPerBlock - 1) / pointThreadsPerBlock;
+    size_t sharedMemSize = nbImages * 9 * sizeof(double);
+    computeResidualsKernel<<<blocks, pointThreadsPerBlock, sharedMemSize>>>(
+        gpuData.d_pointsX, gpuData.d_pointsY, gpuData.d_baseHoms,
+        gpuData.d_Residuals, nbImages, gpuData.nbPoints, lambda
+    );
+    GPU_ERRCHK(cudaPeekAtLastError());
 
-    // SharedMemory for Base+Perturbed homographies + reduction buffer
-    size_t sharedMemSize = (nbImages * 18 + pointThreadsPerBlock) * sizeof(double);
-    
+    // 3. Compute Jacobian (Columns)
+    cudaStream_t streams[gpuData.BATCH_SIZE];
+    for(int i = 0; i < gpuData.BATCH_SIZE; i++) cudaStreamCreate(&streams[i]);
+
+    int homThreads = 128;
+    int homBlocks = (nbImages + homThreads - 1) / homThreads;
+    size_t jacSharedMem = nbImages * 18 * sizeof(double);
+
     for(unsigned int batchStart = 0; batchStart < params.size(); batchStart += gpuData.BATCH_SIZE)
     {
         int batchSize = std::min((unsigned int)gpuData.BATCH_SIZE, (unsigned int)(params.size() - batchStart));
         
-        // Queue all kernels for batch
         for(int b = 0; b < batchSize; b++) {
             unsigned int paramIdx = batchStart + b;
             double delta = std::max(std::min(std::fabs(params[paramIdx])*1.0e-4,1.0e-6),1.0e-13);
             
-            // D2D copy of base params to batch buffer on stream b
+            // Prepare perturbed params for this stream
             cudaMemcpyAsync(gpuData.d_perturbedParams_batch[b], gpuData.d_params, 
                            params.size() * sizeof(double), cudaMemcpyDeviceToDevice, streams[b]);
-            GPU_ERRCHK(cudaPeekAtLastError());
             
-            // Update only the perturbed parameter on stream b
             double perturbedVal = params[paramIdx] + delta;
             cudaMemcpyAsync(gpuData.d_perturbedParams_batch[b] + paramIdx, &perturbedVal, 
                            sizeof(double), cudaMemcpyHostToDevice, streams[b]);
-            GPU_ERRCHK(cudaPeekAtLastError());
             
-            // Compute perturbed homographies on stream b
-            computeHomographiesKernel<<<blocks, threadsPerBlock, 0, streams[b]>>>(
+            // Compute perturbed homographies
+            // Calling kernel directly because we are in streams
+            computeHomographiesKernel<<<homBlocks, homThreads, 0, streams[b]>>>(
                 gpuData.d_perturbedParams_batch[b], gpuData.d_imageWidths, gpuData.d_imageHeights,
                 gpuData.d_perturbedHoms_batch[b], nbImages, referenceImage
             );
-            GPU_ERRCHK(cudaPeekAtLastError());
-            
-            // Compute jacobian column on stream b
-            jacobianKernel<<<gpuData.pointBlocks, pointThreadsPerBlock, sharedMemSize, streams[b]>>>(
+
+            // Compute Jacobian Column (Row in Memory)
+            computeJacobianColumnKernel<<<blocks, pointThreadsPerBlock, jacSharedMem, streams[b]>>>(
                 gpuData.d_pointsX, gpuData.d_pointsY,
-                gpuData.d_params, gpuData.d_baseHoms, gpuData.d_perturbedHoms_batch[b],
-                gpuData.d_blockResults_batch[b],
-                gpuData.d_imageWidths, gpuData.d_imageHeights,
+                gpuData.d_baseHoms, gpuData.d_perturbedHoms_batch[b],
+                gpuData.d_JacobianT,
                 nbImages, gpuData.nbPoints, paramIdx, delta, lambda
             );
-            GPU_ERRCHK(cudaPeekAtLastError());
-        }
-        
-        // Sync streams
-        for(int b = 0; b < batchSize; b++) {
-            cudaStreamSynchronize(streams[b]);
-        }
-        
-        // Get results
-        for(int b = 0; b < batchSize; b++) {
-            unsigned int paramIdx = batchStart + b;
-            
-            // Copy result back from stream b
-            std::vector<double> h_blockResults(gpuData.pointBlocks);
-            cudaMemcpy(h_blockResults.data(), gpuData.d_blockResults_batch[b], 
-                      gpuData.pointBlocks * sizeof(double), cudaMemcpyDeviceToHost);
-            
-            // Sum all block results to get the final jacobian derivative
-            // TODO use thrust here similar to error?
-            double sum = 0.0;
-            for(double val : h_blockResults) {
-                sum += val;
-            }
-            
-            // Store jacobian column value
-            jacobi.col(paramIdx)[0] = sum;
         }
     }
     
-    // Clean up streams
     for(int i = 0; i < gpuData.BATCH_SIZE; i++) {
+        cudaStreamSynchronize(streams[i]);
         cudaStreamDestroy(streams[i]);
     }
+
+    // 4. Compute JtJ and Jtr
+    dim3 gridJtJ((params.size() + 15)/16, (params.size() + 15)/16);
+    dim3 blockJtJ(16, 16);
+    computeJtJKernel<<<gridJtJ, blockJtJ>>>(gpuData.d_JacobianT, gpuData.d_JtJ, params.size(), gpuData.nbPoints);
+    GPU_ERRCHK(cudaPeekAtLastError());
+
+    dim3 gridGrad((params.size() + 255)/256);
+    dim3 blockGrad(256);
+    computeGradientKernel<<<gridGrad, blockGrad>>>(gpuData.d_JacobianT, gpuData.d_Residuals, gpuData.d_Jtr, params.size(), gpuData.nbPoints);
+    GPU_ERRCHK(cudaPeekAtLastError());
+
+    // 5. Download Results
+    GPU_ERRCHK(cudaDeviceSynchronize()); // Wait for JtJ/Grad
+    
+    cudaMemcpy(JtJ.data(), gpuData.d_JtJ, params.size() * params.size() * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(Jtr.data(), gpuData.d_Jtr, params.size() * sizeof(double), cudaMemcpyDeviceToHost);
 }
 #pragma endregion
 

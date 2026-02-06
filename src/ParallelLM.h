@@ -27,6 +27,13 @@ struct GpuOptimizationData {
     double *d_baseHoms = nullptr;
     double *d_perturbedHoms = nullptr;
     double *d_blockResults = nullptr;
+    
+    // Full Jacobian / Hessian buffers
+    double *d_JacobianT = nullptr; // N_params * M_points (Transposed for coalescing)
+    double *d_Residuals = nullptr; // M_points
+    double *d_JtJ = nullptr;       // N_params * N_params
+    double *d_Jtr = nullptr;       // N_params
+
     int pointBlocks = 0;  // Cached for Jacobian computation
     
     // Batched Jacobian buffers (4 parallel streams)
@@ -66,10 +73,10 @@ public:
     int minimize(Eigen::VectorXd &a, const double &X, const unsigned int nbMaxIterations, const bool statVerbose = true);
 
 protected:
-    double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies);
+    double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies, double* d_overrideHomographies = nullptr);
 
     void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
-    void computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
+    void computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr);
     
     void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
     void computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H);
