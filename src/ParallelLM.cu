@@ -6,15 +6,7 @@
 
 #include "../common/utils_cuda.h"
 
-ParallelLM::ParallelLM( const std::vector<Eigen::MatrixXd> &PointCorresp,
-                        const Eigen::VectorXd imageWidths, const Eigen::VectorXd imageHeights,
-                        const unsigned int referenceImageId)
-                        :   correspondences(PointCorresp),
-                            imageWidth(imageWidths),
-                            imageHeight(imageHeights),
-                            referenceImage(referenceImageId), 
-                            nbImages(correspondences.size()){}
-
+#pragma region GPU Upload
 void GpuOptimizationData::uploadCorrespondences(const std::vector<Eigen::MatrixXd>& correspondences) {
     nbPoints = correspondences[0].rows();
     nbImages = correspondences.size();
@@ -75,6 +67,17 @@ void GpuOptimizationData::allocateJacobianBuffers(int nbImagesParam, int nbPoint
         cudaMalloc(&d_blockResults_batch[i], pointBlocks * sizeof(double));
     }
 }
+#pragma endregion
+
+#pragma region Constructors and Destructors
+ParallelLM::ParallelLM( const std::vector<Eigen::MatrixXd> &PointCorresp,
+                        const Eigen::VectorXd imageWidths, const Eigen::VectorXd imageHeights,
+                        const unsigned int referenceImageId)
+                        :   correspondences(PointCorresp),
+                            imageWidth(imageWidths),
+                            imageHeight(imageHeights),
+                            referenceImage(referenceImageId), 
+                            nbImages(correspondences.size()){}
 
 GpuOptimizationData::~GpuOptimizationData() {
     if(d_pointsX) cudaFree(d_pointsX);
@@ -96,34 +99,9 @@ GpuOptimizationData::~GpuOptimizationData() {
         if(d_blockResults_batch[i]) cudaFree(d_blockResults_batch[i]);
     }
 }
+#pragma endregion
 
-#pragma region Kernels
-
-/* Potential base to reduce differently
-__device__ double blockReduceSum(double val) {
-    static __shared__ double shared[32]; // Shared mem for the 32 partial sums
-    int lane = threadIdx.x % 32;
-    int wid = threadIdx.x / 32;
-
-    // 1. Warp-level reduction
-    cg::thread_block_tile<32> tile = cg::tiled_partition<32>(cg::this_thread_block());
-    double sum = cg::reduce(tile, val, cg::plus<double>());
-
-    // 2. Save the sum from each warp to shared memory
-    if (lane == 0) shared[wid] = sum;
-
-    __syncthreads(); // Wait for all partial sums
-
-    // 3. Final warp reduction (assuming block size <= 1024, max 32 warps)
-    sum = (threadIdx.x < blockDim.x / 32.0) ? shared[lane] : 0.0;
-    
-    if (wid == 0) {
-        sum = cg::reduce(tile, sum, cg::plus<double>());
-    }
-
-    return sum;
-}*/
-
+#pragma region Kernels: Error
 __global__
 void computeErrorKernel(
     const double* __restrict__ pointsX, 
@@ -193,10 +171,11 @@ void computeErrorKernel(
         point_error += (lambda * dx * dx) + (dy * dy);
     }
 
-    // TODO maybe reduce here?
     partialErrors[i] = point_error;
 }
+#pragma endregion
 
+#pragma region Kernels: Homographies
 // Compute Euler angle rotation matrices on GPU
 __device__
 void deviceEulerAngle(const double x, const double y, const double z, double* R)
@@ -360,11 +339,13 @@ void computeHomographiesKernel(
     deviceMatMul3x3(Knew, temp2, temp3);
     deviceMatMul3x3(HoutInv, temp3, &homographies[imageId * 9]);
 }
+#pragma endregion
 
+#pragma region Kernels: Jacobian 
 // Compute error for a specific perturbation direction
 // One block processes all points and sums the jacobian derivative
 __global__
-void jacobianColumnKernel(
+void jacobianKernel(
     const double* __restrict__ pointsX,
     const double* __restrict__ pointsY,
     const double* __restrict__ baseParams,
@@ -402,6 +383,7 @@ void jacobianColumnKernel(
         int pointOffset = pointIdx * nbImages;
         
         // Compute error with base parameters
+        // TODO this is largely duplicated from error kernel refactor?
         double baseError = 0.0;
         {
             double x_sum = 0.0, y_sum = 0.0;
@@ -437,6 +419,7 @@ void jacobianColumnKernel(
         }
         
         // Compute error with perturbed parameters
+        // TODO see above.
         double perturbedError = 0.0;
         {
             double x_sum = 0.0, y_sum = 0.0;
@@ -492,11 +475,11 @@ void jacobianColumnKernel(
         jacobianResult[blockIdx.x] = s_derivSum[0];
     }
 }
-
 #pragma endregion
 
-#pragma region Host
-
+#pragma region Host Orchestrator
+// TODO add toggle for GPU homographies - Is this even logical? Bc we have so much GPU data transfer
+// Maaaybe a toggle for parallel Jacobi and parallel error and properly separate everything there
 int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsigned int nbMaxIteration, const bool statVerbose)
 {
     verbose = statVerbose;
@@ -514,29 +497,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     double rawError = computeError(gpuData, emptyHomographies);
     double initialError = rawError - goal;
 
-    // Initial Jacobian comparison (optional debug)
-    std::cout << "JacobiGPU:\n" << jacobi << std::endl;
-    
-    // Also compute CPU jacobian for comparison
-    Eigen::MatrixXd jacobiCPU(1,params.size());
-    computeJacobi(params, jacobiCPU);
-    std::cout << "JacobiCPU:\n" << jacobiCPU << std::endl;
-    
-    // Print difference
-    Eigen::MatrixXd diff = jacobi - jacobiCPU;
-    std::cout << "Jacobi Difference (GPU - CPU):\n" << diff << std::endl;
-    std::cout << "Jacobi Relative Error (max|diff|/|CPU|):\n";
-    double maxRelError = 0.0;
-    for(int i = 0; i < jacobiCPU.cols(); i++) {
-        double cpuVal = jacobiCPU(0, i);
-        double gpuVal = jacobi(0, i);
-        if(cpuVal != 0) {
-            double relErr = std::abs((gpuVal - cpuVal) / cpuVal);
-            maxRelError = std::max(maxRelError, relErr);
-        }
-    }
-    std::cout << "Max relative error: " << maxRelError << std::endl;
-
     // TODO2 This seems... odd - we need to do N later again. Maybe parallel?
     Eigen::MatrixXd N(jacobi.transpose()*jacobi);
     double average = 0.0;
@@ -550,8 +510,8 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     {
         if (iter % 1000 == 0)
         {
-        std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
-        std::cout << "NewError: " << newError  << std::endl;
+            std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
+            if (iter != 0) { std::cout << "NewError: " << newError  << std::endl; }
         }
 
         // Jacobian computation happens ONCE per outer iteration, not per lambda adjustment
@@ -617,7 +577,9 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 
     return 1;
 }
+#pragma endregion
 
+#pragma region Host Error
 double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies)
 {
     double lambda = 0.01;
@@ -693,38 +655,9 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
     return error;
     #endif
 }
+#pragma endregion
 
-// Note: This isn't optimized whatsoever.
-void ParallelLM::computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi)
-{
-    // statistic
-    ++statisticNbJacobianComputations;
-
-    // Jacobian computation
-    Eigen::VectorXd tempParams(params);
-
-    std::vector<Eigen::Matrix3d> leHomographies(nbImages);
-    computeHomographies(params, leHomographies);
-    double Xcurrent = computeError(gpuData, leHomographies);
-
-    // can be computed column per column
-    for(unsigned int j=0; j<params.size(); ++j)
-    {
-        double delta = std::max(std::min(std::fabs(params[j])*1.0e-4,1.0e-6),1.0e-13); // cf multiple view geometry, 2nd ed., page 602
-
-        tempParams = params;
-        tempParams[j] += delta;                  // P'[j] = P[j] + delta
-        
-        std::vector<Eigen::Matrix3d> leDifferentHomographies(nbImages);
-        computeHomographies(tempParams, leDifferentHomographies);
-        double Xtmp = computeError(gpuData, leDifferentHomographies);// f(P')
-
-        Xtmp = (Xtmp - Xcurrent) / delta;  // for every line i : dX_i/da_j
-
-        jacobi.col(j)[0] = Xtmp;
-    }
-}
-
+#pragma region Jacobian Orchestrator
 // GPU-accelerated Jacobian computation
 void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi)
 {
@@ -732,49 +665,30 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
     
     double lambda = 0.01;
     
-    // === ALLOCATE JACOBIAN BUFFERS ONCE ===
+    // Allocate Jacobian buffers if not already done (that check is in gpuData.allocateJacobianBuffers)
     int pointThreadsPerBlock = 256;
     gpuData.allocateJacobianBuffers(nbImages, gpuData.nbPoints, pointThreadsPerBlock);
     
-    // === UPLOAD PARAMETERS ONCE ===
+    // Parameters (once per jacobian)
     cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
     
-    // === COMPUTE BASE HOMOGRAPHIES ONCE ===
-    int threadsPerBlock = 128;
-    int blocks = (nbImages + threadsPerBlock - 1) / threadsPerBlock;
-    
-    // Prepare image dimensions if not already done
-    if(!gpuData.d_imageWidths) {
-        std::vector<double> widthsVec(nbImages), heightsVec(nbImages);
-        for(int i = 0; i < nbImages; i++) {
-            widthsVec[i] = imageWidth[i];
-            heightsVec[i] = imageHeight[i];
-        }
-        gpuData.uploadImageDimensions(widthsVec, heightsVec);
-    }
-    
     // Compute base homographies on GPU
-    computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
-        gpuData.d_params, gpuData.d_imageWidths, gpuData.d_imageHeights,
-        gpuData.d_baseHoms, nbImages, referenceImage
-    );
-    GPU_ERRCHK(cudaPeekAtLastError());
-    GPU_ERRCHK(cudaDeviceSynchronize());
-    
-    // === PROCESS EACH PARAMETER IN BATCHES ===
-    size_t sharedMemSize = (nbImages * 18 + pointThreadsPerBlock) * sizeof(double);
+    computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
     
     // Create local streams for batched processing
     cudaStream_t streams[gpuData.BATCH_SIZE];
     for(int i = 0; i < gpuData.BATCH_SIZE; i++) {
         cudaStreamCreate(&streams[i]);
     }
+
+    // SharedMemory for Base+Perturbed homographies + reduction buffer
+    size_t sharedMemSize = (nbImages * 18 + pointThreadsPerBlock) * sizeof(double);
     
     for(unsigned int batchStart = 0; batchStart < params.size(); batchStart += gpuData.BATCH_SIZE)
     {
         int batchSize = std::min((unsigned int)gpuData.BATCH_SIZE, (unsigned int)(params.size() - batchStart));
         
-        // === QUEUE ALL KERNELS FOR BATCH ===
+        // Queue all kernels for batch
         for(int b = 0; b < batchSize; b++) {
             unsigned int paramIdx = batchStart + b;
             double delta = std::max(std::min(std::fabs(params[paramIdx])*1.0e-4,1.0e-6),1.0e-13);
@@ -798,7 +712,7 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
             GPU_ERRCHK(cudaPeekAtLastError());
             
             // Compute jacobian column on stream b
-            jacobianColumnKernel<<<gpuData.pointBlocks, pointThreadsPerBlock, sharedMemSize, streams[b]>>>(
+            jacobianKernel<<<gpuData.pointBlocks, pointThreadsPerBlock, sharedMemSize, streams[b]>>>(
                 gpuData.d_pointsX, gpuData.d_pointsY,
                 gpuData.d_params, gpuData.d_baseHoms, gpuData.d_perturbedHoms_batch[b],
                 gpuData.d_blockResults_batch[b],
@@ -808,12 +722,12 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
             GPU_ERRCHK(cudaPeekAtLastError());
         }
         
-        // === SYNC ALL STREAMS IN BATCH ===
+        // Sync streams
         for(int b = 0; b < batchSize; b++) {
             cudaStreamSynchronize(streams[b]);
         }
         
-        // === COLLECT RESULTS FROM BATCH ===
+        // Get results
         for(int b = 0; b < batchSize; b++) {
             unsigned int paramIdx = batchStart + b;
             
@@ -823,6 +737,7 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
                       gpuData.pointBlocks * sizeof(double), cudaMemcpyDeviceToHost);
             
             // Sum all block results to get the final jacobian derivative
+            // TODO use thrust here similar to error?
             double sum = 0.0;
             for(double val : h_blockResults) {
                 sum += val;
@@ -837,36 +752,11 @@ void ParallelLM::computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd
     for(int i = 0; i < gpuData.BATCH_SIZE; i++) {
         cudaStreamDestroy(streams[i]);
     }
-    
-    // Note: DON'T free here - buffers stay resident in gpuData for next iteration
 }
+#pragma endregion
 
-// GPU-only homography computation (keeps results on device)
-// Used during optimization loop where we need homographies to stay on GPU
-void ParallelLM::computeHomographiesGPUDevice(double* d_params, double* d_homographies)
-{
-    int threadsPerBlock = 128;
-    int blocks = (nbImages + threadsPerBlock - 1) / threadsPerBlock;
-    
-    // Ensure image dimensions are uploaded
-    if(!gpuData.d_imageWidths) {
-        std::vector<double> widthsVec(nbImages), heightsVec(nbImages);
-        for(int i = 0; i < nbImages; i++) {
-            widthsVec[i] = imageWidth[i];
-            heightsVec[i] = imageHeight[i];
-        }
-        gpuData.uploadImageDimensions(widthsVec, heightsVec);
-    }
-    
-    computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
-        d_params, gpuData.d_imageWidths, gpuData.d_imageHeights,
-        d_homographies, nbImages, referenceImage
-    );
-    GPU_ERRCHK(cudaPeekAtLastError());
-    GPU_ERRCHK(cudaDeviceSynchronize());
-}
-
-// GPU-accelerated homography computation (downloads to host)
+#pragma region Host Homographies Orchestrator
+// GPU-accelerated homography computation (downloads to host -> Wrapper for computeHomographiesGPUDevice)
 void ParallelLM::computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H)
 {
     double* d_params;
@@ -899,115 +789,30 @@ void ParallelLM::computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Ei
     cudaFree(d_params);
     cudaFree(d_homographies);
 }
-#pragma endregion
 
-#pragma region Homographies
-// CPU for now, GPU later?
-void ParallelLM::computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const
+// GPU-only homography computation (keeps results on device)
+// Used during optimization loop where we need homographies to stay on GPU
+void ParallelLM::computeHomographiesGPUDevice(double* d_params, double* d_homographies)
 {
-  // compute the internal parameters and rotation matrices
-  std::vector<Eigen::Matrix3d> Koriginal(nbImages);
-  std::vector<Eigen::Matrix3d> Knew(nbImages);
-  std::vector<Eigen::Matrix3d> R(nbImages);
-  computeKR(x,Koriginal,Knew,R);
-
-  // compute the centering homography
-  std::vector<Eigen::Matrix3d> Hcenter(nbImages);    
-  for(unsigned int i=0; i<nbImages; ++i){ 
-    // Hcenter
-    Hcenter[i].setIdentity();
-    Hcenter[i](0,2) = -imageHeight[i] / 2.0;
-    Hcenter[i](1,2) = -imageWidth[i]/ 2.0;
-    ////  Hcenter[i](0,2) = -imageWidth[i] / 2.0;
-    ////  Hcenter[i](1,2) = -imageHeight[i]/ 2.0;
-  }
+    int threadsPerBlock = 128;
+    int blocks = (nbImages + threadsPerBlock - 1) / threadsPerBlock;
     
-  // compute the reverse centering homography
-  Eigen::Matrix3d HoutInv;    
-  HoutInv.setIdentity();
-  HoutInv(0,2) = imageHeight[referenceImage]  / 2.0;
-  HoutInv(1,2) = imageWidth[referenceImage] / 2.0;
-  ////HoutInv(0,2) = imageWidth[referenceImage]  / 2.0;
-  ////HoutInv(1,2) = imageHeight[referenceImage] / 2.0;
-
-  // compute the homographies
-  Eigen::Matrix3d Koriginal_inv;
-  for(unsigned int i=0; i<nbImages; ++i){
-    Koriginal_inv = Koriginal[i].inverse();
-    H[i] = HoutInv * Knew[i] * R[i] * Koriginal_inv * Hcenter[i];
-  }
-}
-
-void ParallelLM::computeKR(const Eigen::VectorXd &x, 
-                               std::vector<Eigen::Matrix3d> &Koriginal,
-                               std::vector<Eigen::Matrix3d> &Knew,
-                               std::vector<Eigen::Matrix3d> &R) const
-{
-  // extract the data from vector x
-  std::vector<double> Rx(nbImages);
-  std::vector<double> Ry(nbImages);
-  std::vector<double> Rz(nbImages);
-  std::vector<double> alpha(nbImages);
-  readData(x,Rx,Ry,Rz,alpha);
-
-  // build the internal parameters
-  for(unsigned int i=0; i<nbImages; ++i){ 
-    // Koriginal
-    Koriginal[i].setIdentity();
-    Koriginal[i](0,0) = Koriginal[i](1,1) = sqrt(pow(imageWidth[i],2) + pow(imageHeight[i],2));
-
-    // Knew
-    Knew[i] = Koriginal[i];
-    if(i != referenceImage) Knew[i](0,0) = Knew[i](1,1) = Koriginal[i](0,0) * pow(3.0,alpha[i]);
-  }
-
-  // build the rotation matrices
-  for(unsigned int i=0; i<nbImages;i++){ 
-    if(i != referenceImage) R[i] = eulerAngle(Rx[i], Ry[i], Rz[i]);
-    else R[i] = eulerAngle(0.0, Ry[i], Rz[i]);
-  }
-}
-
-Eigen::Matrix3d ParallelLM::eulerAngle(const double &x, const double &y, const double &z) const 
-{
-  // x
-  Eigen::Matrix3d Rx;
-  Rx.setIdentity();
-  Rx(1,1) =  Rx(2,2) = cos(x);
-  Rx(1,2) = -sin(x);
-  Rx(2,1) = -Rx(1,2);
-
-  // y
-  Eigen::Matrix3d Ry;
-  Ry.setIdentity();
-  Ry(0,0) =  Ry(2,2) = cos(y);
-  Ry(0,2) =  sin(y);
-  Ry(2,0) = -Ry(0,2);
-
-  // z
-  Eigen::Matrix3d Rz;
-  Rz.setIdentity();
-  Rz(0,0) = Rz(1,1) = cos(z);
-  Rz(0,1) = -sin(z);
-  Rz(1,0) = -Rz(0,1);
-
-  // in the order Y-Z-X
-  return Rx * Rz * Ry;
-}
-
-void ParallelLM::readData(const Eigen::VectorXd &x,
-                                  std::vector<double> &Rx,
-                                  std::vector<double> &Ry,
-                                  std::vector<double> &Rz,
-                                  std::vector<double> &alpha) const
-{
-  unsigned int index = 0;
-  for(unsigned int i=0; i<nbImages; ++i){
-    Rx[i]    = x[index++];
-    Ry[i]    = x[index++];
-    Rz[i]    = x[index++];
-    alpha[i] = x[index++];    
-  }
+    // Ensure image dimensions are uploaded
+    if(!gpuData.d_imageWidths) {
+        std::vector<double> widthsVec(nbImages), heightsVec(nbImages);
+        for(int i = 0; i < nbImages; i++) {
+            widthsVec[i] = imageWidth[i];
+            heightsVec[i] = imageHeight[i];
+        }
+        gpuData.uploadImageDimensions(widthsVec, heightsVec);
+    }
+    
+    computeHomographiesKernel<<<blocks, threadsPerBlock>>>(
+        d_params, gpuData.d_imageWidths, gpuData.d_imageHeights,
+        d_homographies, nbImages, referenceImage
+    );
+    GPU_ERRCHK(cudaPeekAtLastError());
+    GPU_ERRCHK(cudaDeviceSynchronize());
 }
 #pragma endregion
 
@@ -1024,141 +829,4 @@ std::string ParallelLM::statistics(const std::string &convergence, const double 
  
   return stat.str();
 }
-#pragma endregion
-
-// Not doing this right now.
-#pragma region Dynamic
-/*
-__global__
-void orchestrateLM(double* uData, int uSize, const double* goalData, const int goalSize, unsigned int maxIter,
-    double* J, double* initError,
-    double* epsilon, double* epsilon2, double* newPrediction, double* d_delta_a, double* d_JTJ,
-    unsigned int* statsIter, unsigned int* statsJacob, bool verbose)
-{
-    // Calc init error
-    // TODO2 proper residual-kernel. Will need to check that this works with other calls to (where we aren't doing error(a)-X but the other way around)
-    residual_kernel<<<1, 1>>>(uData, goalData, initError, goalSize, false); // Calculates InitError -> error(a)-X
-    cudaDeviceSynchronize();
-
-    // TODO3 proper jacobian-kernel -> SparseMatrix. Might need to change memory layout etc
-    jacobian_kernel<<<1,1>>>(uData, J, uSize, goalSize);
-    (*statsJacob)++;
-
-    // TODO1 lamda.
-
-    unsigned int counter = 0;
-    bool accepted = false;
-    for(unsigned int iter=0; iter < maxIter; ++iter)
-    {
-        if (iter % 1000 == 0)
-        {
-            printf("Iter: %u/%u\n", iter, maxIter);
-        }
-
-        // TODO3 again: Proper threads and blocks
-        jacobian_kernel<<<1,1>>>(uData, J, uSize, goalSize);
-        cudaDeviceSynchronize();
-        (*statsJacob)++;
-
-        // epsilon
-        residual_kernel<<<1,1>>>(uData, goalData, epsilon, goalSize);
-        
-        unsigned int counter = 0;
-        bool accepted = false;
-        //This could *TECHNICALLY* be parallelized BUT that might then create other problems.
-        do {
-            // TODO solver
-
-            for(int i=0; i<uSize; i++) newPrediction[i] = uData[i] + delta_a[i]; // TODO kernel?
-
-
-            residual_kernel<<<1,1>>>(newPrediction, goalData, epsilon2, goalSize);
-            
-            // Did we improve?
-            if (epsilon2 < epsilon) {
-                lambda /= 10.0;
-                for(int i=0; i<uSize; i++) uData[i] = newPrediction[i];         // Success: accept the move // TODO kernel?
-                accepted = true;
-            } else {
-                lambda *= 10.0; // Failure: increase damping
-                accepted = false;
-            }
-
-            ++counter;
-            if(counter > 100){
-                // TODO4 stats print
-                //if(verbose) std::cout << statistics("true",initialError,(error(a)-X));
-                return;
-            }
-        } while(!accepted);
-
-        (*statsIter)++;
-        // TODO4 stats print
-    }
-}
-
-int ParallelLM::minimize(Eigen::VectorXd &unknown, const Eigen::VectorXd &goal, const unsigned int nbMaxIteration, const bool statVerbose)
-{
-    verbose = statVerbose;
-    statisticNbIterations = statisticNbJacobianComputations = 0;
-
-    // Prepare data for kernels
-    double* uData = unknown.data();
-    int uSize = static_cast<int>(unknown.size());
-    double* d_unknown;
-    cudaMalloc(&d_unknown, uSize * sizeof(double));
-    cudaMemcpy(d_unknown, uData, uSize * sizeof(double), cudaMemcpyHostToDevice);
-    // TODO check if this (goal) can be optimized.
-    const double* goalData = goal.data();
-    const int goalSize = static_cast<int>(goal.size());
-    double* d_goal;
-    cudaMalloc(&d_goal, goalSize * sizeof(double));
-    cudaMemcpy(d_goal, goalData, goalSize * sizeof(double), cudaMemcpyHostToDevice);
-    // Statisticts
-    unsigned int* devStatsIter;
-    unsigned int* devStatsJacob; 
-    cudaMalloc(&devStatsIter, sizeof(int));
-    cudaMalloc(&devStatsJacob, sizeof(int));
-    cudaMemset(devStatsIter, 0, sizeof(unsigned int));
-    cudaMemset(devStatsJacob, 0, sizeof(unsigned int));
-
-    // Jacobian Pre-Alloc
-    double* d_J;
-    int jSize = goalSize * uSize; // Rows * Cols
-    cudaMalloc(&d_J, jSize * sizeof(double));
-    // Also allocate a buffer for the error vector: error(a) - X
-    double* d_error;
-    cudaMalloc(&d_error, sizeof(double));
-
-    //LM Iterations PreAlloc
-    // Pre-allocate these on Host before calling orchestrateLM
-    double *d_epsilon, *d_epsilon2, *d_a2, *d_delta_a, *d_JTJ;
-    cudaMalloc(&d_epsilon, sizeof(double));
-    cudaMalloc(&d_epsilon2, sizeof(double));
-    cudaMalloc(&d_a2, uSize * sizeof(double));
-    cudaMalloc(&d_delta_a, uSize * sizeof(double));
-    cudaMalloc(&d_JTJ, uSize * uSize * sizeof(double));
-
-    // Start orchestrator kernel
-    orchestrateLM<<<1, 1>>>(uData, uSize, goalData, goalSize, nbMaxIteration,
-        d_J, d_error,
-        d_epsilon, d_epsilon2, d_a2, d_delta_a, d_JTJ,
-        devStatsIter, devStatsJacob, verbose);
-
-    cudaMemcpy(&statisticNbIterations, devStatsIter, sizeof(unsigned int), cudaMemcpyDeviceToHost);
-    cudaMemcpy(&statisticNbJacobianComputations, devStatsJacob, sizeof(unsigned int), cudaMemcpyDeviceToHost);
-    
-    GPU_ERRCHK( cudaPeekAtLastError() );
-    GPU_ERRCHK( cudaDeviceSynchronize() );
-
-    GPU_ERRCHK( cudaFree(d_unknown) );
-    GPU_ERRCHK( cudaFree(d_goal) );
-    GPU_ERRCHK( cudaFree(devStatsIter) );
-    GPU_ERRCHK( cudaFree(devStatsJacob) );
-
-    log_msg("IterNum: {}", statisticNbIterations);
-    log_msg("JacobNum: {}", statisticNbJacobianComputations);
-
-    return 1;
-}*/
 #pragma endregion

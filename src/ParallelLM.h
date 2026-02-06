@@ -35,6 +35,7 @@ struct GpuOptimizationData {
     double *d_perturbedHoms_batch[BATCH_SIZE] = {nullptr};
     double *d_blockResults_batch[BATCH_SIZE] = {nullptr};
     
+    // General data, no upload to GPU mem
     int nbPoints = 0;
     int nbImages = 0;
 
@@ -48,6 +49,7 @@ struct GpuOptimizationData {
 class ParallelLM
 {
 protected :
+    GpuOptimizationData gpuData;
     std::vector<Eigen::MatrixXd> correspondences;
     Eigen::VectorXd imageWidth;
     Eigen::VectorXd imageHeight;
@@ -59,17 +61,20 @@ public:
                     const Eigen::VectorXd imageWidths, const Eigen::VectorXd imageHeights,
                     const unsigned int referenceImageId = 0);
     ~ParallelLM() {}
+
     // This will be/start our orchestator
     int minimize(Eigen::VectorXd &a, const double &X, const unsigned int nbMaxIterations, const bool statVerbose = true);
 
 protected:
     double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies);
+
     void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
     void computeJacobiGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
+    
+    void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
     void computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H);
     void computeHomographiesGPUDevice(double* d_params, double* d_homographies);
 
-    void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
     void computeKR(const Eigen::VectorXd &x, 
              std::vector<Eigen::Matrix3d> &Koriginal,
              std::vector<Eigen::Matrix3d> &Knew,
@@ -85,15 +90,7 @@ protected:
     std::string statistics(const std::string &convergence, const double &initErr, const double &finalErr)const;
     void errorStat(const Eigen::VectorXd &vecError, const Eigen::VectorXd &targetError) const; 
 
-    // We do NOT need:
-    // lMJacobian_A -> Needs to be computed on GPU -> Kernel(function)
-    // lMCheckImprovement -> Needs to be computed on GPU -> Kernel
-    
-    void test();
 
-    GpuOptimizationData gpuData;
-
-    // Some stats. Dunno where we will put these yet so lets put them here first
     unsigned int statisticNbIterations;
     unsigned int statisticNbJacobianComputations; // Will have to be seen if this is actually applicable
     unsigned int statisticsNbInnerIterations;
