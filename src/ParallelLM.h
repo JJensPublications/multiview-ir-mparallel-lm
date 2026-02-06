@@ -11,6 +11,16 @@
 #include <cusolverDn.h>
 #endif
 
+#ifdef CUDA_LM_SOLVE
+#define CUSOLVER_CHECK(call) \
+    do { \
+        cusolverStatus_t err = call; \
+        if (err != CUSOLVER_STATUS_SUCCESS) { \
+            printf("CUSOLVER error at %s:%d\n", __FILE__, __LINE__); \
+        } \
+    } while (0)
+#endif
+
 struct GpuOptimizationData {
     const std::vector<Eigen::MatrixXd> stored_correspondences;
     

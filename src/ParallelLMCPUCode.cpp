@@ -1,5 +1,14 @@
 #include "ParallelLM.h"
 
+ParallelLM::ParallelLM( const std::vector<Eigen::MatrixXd> &PointCorresp,
+                        const Eigen::VectorXd imageWidths, const Eigen::VectorXd imageHeights,
+                        const unsigned int referenceImageId)
+                        :   correspondences(PointCorresp),
+                            imageWidth(imageWidths),
+                            imageHeight(imageHeights),
+                            referenceImage(referenceImageId), 
+                            nbImages(correspondences.size()){}
+
 #pragma region Jacobi CPU
 // Note: This isn't optimized
 // Also: This will call the GPU error computation if CUDA_LM_ERROR is defined
@@ -142,5 +151,20 @@ void ParallelLM::readData(const Eigen::VectorXd &x,
     Rz[i]    = x[index++];
     alpha[i] = x[index++];    
   }
+}
+#pragma endregion
+
+#pragma region Stats
+std::string ParallelLM::statistics(const std::string &convergence, const double &initErr, const double &finalErr)const
+{
+  std::ostringstream stat;
+  stat << "    convergence reached  : " << convergence << std::endl
+       << "    iterations           : " << statisticNbIterations << std::endl
+       << "    inner iterations     : " << statisticsNbInnerIterations << std::endl
+       << "    jacobian computation : " << statisticNbJacobianComputations << std::endl
+       << "    initial error        : " << initErr << std::endl
+       << "    final error          : " << finalErr << std::endl;
+ 
+  return stat.str();
 }
 #pragma endregion
