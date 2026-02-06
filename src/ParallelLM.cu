@@ -149,6 +149,7 @@ void computeResidualsKernel(
 }
 #pragma endregion
 
+#ifdef CUDA_LM_JACOBI
 #pragma region Kernels: Homographies
 // Compute Euler angle rotation matrices on GPU
 __device__
@@ -410,6 +411,7 @@ void computeGradientKernel(
     
     Jtr[paramIdx] = sum;
 }
+#endif
 
 #pragma endregion
 
@@ -422,6 +424,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     // Upload to GPUMem
     gpuData.uploadCorrespondences(correspondences);
 
+#ifdef CUDA_LM_JACOBI
     // Prepare buffers
     Eigen::MatrixXd JtJ(params.size(), params.size());
     Eigen::VectorXd Jtr(params.size());
@@ -574,6 +577,90 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 
     if(verbose) std::cout << statistics("false", initialError, (newError-goal));
     return 1;
+#else
+    // Init Error
+    std::vector<Eigen::Matrix3d> homographies(nbImages);
+    computeHomographies(params,homographies);
+    double rawError = computeError(gpuData, homographies);
+    double initialError = rawError - goal;
+
+    Eigen::MatrixXd jacobi(1,params.size());
+    computeJacobi(params, jacobi);
+
+    // TODO2 This seems... odd - we need to do N later again. Maybe parallel?
+    Eigen::MatrixXd N(jacobi.transpose()*jacobi);
+    double average = 0.0;
+    for(unsigned int i=0; i<N.rows(); ++i)
+        average += N(i,i);
+    double lambda = 1.0e-3 * average/(double)N.rows();
+
+    double newError = 0;
+    std::cout << "InitError: " << rawError  << std::endl;
+    for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
+    {
+        if (iter % 1000 == 0)
+        {
+        std::cout << "Iter: " << iter << "/" << nbMaxIteration << std::endl;
+        std::cout << "NewError: " << newError  << std::endl;
+        }
+
+        // Error (and jacobi if needed)
+        if (iter > 0) {
+            computeJacobi(params, jacobi);
+            computeHomographies(params,homographies);
+            rawError = computeError(gpuData, homographies);
+        }
+        double epsilon = goal - rawError;
+
+        // iteration to update lambda if not adapted
+        unsigned int counter = 0;
+        bool accepted = false; // true if an iteration makes improvement
+        do{
+            // find delta
+            // TODO4 parallel solver (also: this is inefficient as hell as we compute jtranspose*j twice here, and another time earlier. what.)
+            Eigen::VectorXd delta(params.size());
+            Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
+            Id.setIdentity();
+            delta = (jacobi.transpose()*jacobi + lambda*Id).jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(jacobi.transpose()*epsilon);
+
+            // update parameters
+            Eigen::VectorXd newParams(params + delta);
+
+            // compute new error vector
+            std::vector<Eigen::Matrix3d> newHomographies(nbImages);
+            computeHomographies(newParams,newHomographies);
+            newError = computeError(gpuData, newHomographies);
+            double epsilon2 = goal-newError;
+
+            // compare error
+            if(epsilon2 * epsilon2 < epsilon * epsilon) // if better
+            {
+                lambda /= 10.0;
+                params = newParams;
+                accepted = true;
+            }else
+            {
+                lambda *= 10.0;
+                accepted = false;
+                // TODO track this better
+            }
+
+            // counter
+            ++counter;
+            if(counter > 100){
+                if(verbose) std::cout << statistics("true", initialError, (rawError-goal));
+                return 1;
+            }
+            ++statisticsNbInnerIterations;
+
+        }while(accepted == false); // end of an iteration
+
+        ++statisticNbIterations;
+    }
+
+    if(verbose) std::cout << statistics("false", initialError, (newError-goal));
+    return 1;
+#endif
 }
 #pragma endregion
 
@@ -581,7 +668,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies, double* d_overrideHomographies)
 {
     double lambda = 0.01;
-    #ifdef CUDA_LM_ERROR
 
     // If homographies provided (CPU vector), upload them
     if(!homographies.empty()) {
@@ -629,39 +715,10 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
     double totalError = thrust::reduce(ptr, ptr + data.nbPoints);
 
     return totalError;
-    #else
-    double error = 0;
-    Eigen::Vector3d pt;
-    for(unsigned int i=0; i<correspondences[0].rows(); ++i){
-        double y_avg = 0.0;
-        double x_avg = 0.0;
-        for(unsigned int j=0; j<nbImages; j++){
-            Eigen::Vector3d tmp = correspondences[j].row(i).transpose();
-            Eigen::Vector3d pt = homographies[j] * tmp;
-            pt /= pt(2);
-            x_avg += pt(0);
-            y_avg += pt(1);
-        }
-    
-        x_avg /= (double)nbImages;
-        y_avg /= (double)nbImages;
-
-        // error = sum of the difference with the average
-        for(unsigned int j=0; j<nbImages; j++)
-        {
-            Eigen::Vector3d tmp = correspondences[j].row(i).transpose();
-            Eigen::Vector3d pt = homographies[j] * tmp;
-            pt /= pt(2);
-            double dx = x_avg - pt(0);
-            double dy = y_avg - pt(1);
-            error += lambda * dx * dx + dy * dy;
-        }
-    }
-    return error;
-    #endif
 }
 #pragma endregion
 
+#ifdef CUDA_LM_JACOBI
 #pragma region Jacobian/Hessian Orchestrator
 void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr)
 {
@@ -812,6 +869,7 @@ void ParallelLM::computeHomographiesGPUDevice(double* d_params, double* d_homogr
     GPU_ERRCHK(cudaPeekAtLastError());
     GPU_ERRCHK(cudaDeviceSynchronize());
 }
+#endif
 #pragma endregion
 
 #pragma region GPU Solver Orchestrator

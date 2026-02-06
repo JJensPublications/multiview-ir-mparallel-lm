@@ -1,8 +1,8 @@
 #ifndef ParallelLM_h
 #define ParallelLM_h
 
-#define CUDA_LM_ERROR
-#define CUDA_LM_SOLVE
+//#define CUDA_LM_JACOBI
+//#define CUDA_LM_SOLVE
 
 #pragma once
 #include <Eigen/Dense>
@@ -100,11 +100,15 @@ protected:
     double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies, double* d_overrideHomographies = nullptr);
 
     void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
+#ifdef CUDA_LM_JACOBI
     void computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr);
+#endif
     
     void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
+#ifdef CUDA_LM_JACOBI
     void computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H);
     void computeHomographiesGPUDevice(double* d_params, double* d_homographies);
+#endif
 
 #ifdef CUDA_LM_SOLVE
     void solveSystemGPU(int paramSize, double lambda);
