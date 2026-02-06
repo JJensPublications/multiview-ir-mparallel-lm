@@ -1,6 +1,8 @@
 #ifndef MultiRectification_h
 #define MultiRectification_h
 
+#define USE_PARALLEL_LM
+
 #include <vector>
 
 #include <Eigen/Dense>

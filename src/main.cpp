@@ -18,7 +18,8 @@
 #include "utils.h"
 #include "ParallelLM.h"
 
-const bool verboseLM = true;
+// Set to false for testing purposes. In case of bugs: Turn on.
+const bool verboseLM = false;
 
 namespace fs = std::filesystem;
 
@@ -26,6 +27,8 @@ int main(int argc, char ** argv)
 {
     LOG::InitializeLogFile();
     CUDA::Initialize();
+    Timer totalTimer;
+    totalTimer.Reset();
 
     HomographyHandler homographyHandler;
     std::string inputPath = "../input/";
@@ -174,6 +177,7 @@ int main(int argc, char ** argv)
         cv::imwrite(stringEnumerator(outputPath + "imageRes_", im, 2,".jpg"), cropped);
     }
 #endif
+    log_msg("{}", totalTimer.ToString("Total processing time"));
     cv::waitKey(1000);
 
     return 0;
