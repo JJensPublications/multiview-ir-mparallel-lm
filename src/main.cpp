@@ -10,7 +10,7 @@
 #include <Eigen/Dense>
 
 #include "StringEnumerator.hpp"
-#include "PointCorrespondanceLoader.hpp"
+#include "PointCorrespondanceHandler.hpp"
 #include "MultiRectification.hpp"
 #include "HomographyHandler.hpp"
 #include "SurfGenerator.hpp"
@@ -38,24 +38,27 @@ int main(int argc, char ** argv)
     // Use args
     if (argc >= 3) {
         inputPath = argv[1];
+        if (!inputPath.empty() && inputPath.back() != '/' && inputPath.back() != '\\') inputPath += "/";
         outputPath = argv[2];
-	if (argc >= 4) {
-	    std::string arg(argv[3]);
-	    if (arg.front() != '[' || arg.back() != ']') {
-        	throw std::invalid_argument("ROI argument must be in the format [DX,DY,DW,DH]");
-    	}
-	    std::string inner = arg.substr(1, arg.size() - 2);
-	    std::stringstream ss(inner);
-    	std::string token;
+        if (!outputPath.empty() && outputPath.back() != '/' && outputPath.back() != '\\') outputPath += "/";
+        
+        if (argc >= 4) {
+            std::string arg(argv[3]);
+            if (arg.front() != '[' || arg.back() != ']') {
+                throw std::invalid_argument("ROI argument must be in the format [DX,DY,DW,DH]");
+            }
+            std::string inner = arg.substr(1, arg.size() - 2);
+            std::stringstream ss(inner);
+            std::string token;
 
-    	while (std::getline(ss, token, ',')) {
-            roiParams.push_back(std::stoi(token));
-    	}
+            while (std::getline(ss, token, ',')) {
+                roiParams.push_back(std::stoi(token));
+            }
 
-    	if (roiParams.size() != 4) {
-        	throw std::invalid_argument("ROI argument must contain exactly 4 integers");
-    	}
-	}
+            if (roiParams.size() != 4) {
+                throw std::invalid_argument("ROI argument must contain exactly 4 integers");
+            }
+        }
     } else {
         std::cout << "Usage: " << argv[0] << " <inputPath> <outputPath>" << std::endl;
         return 1;
@@ -97,6 +100,17 @@ int main(int argc, char ** argv)
         images.push_back(img);
     }
 
+    if (listFiles.size() == imageFiles.size()) {
+        for (const auto& listFile : listFiles) {
+            std::cout << "Loading points from: " << listFile << std::endl;
+            correspondences.push_back(load_point_correspondances(listFile)); // Use implementation from PointCorrespondanceHandler
+        }
+        std::cout << "Loaded " << correspondences.size() << " correspondence sets from list files." << std::endl;
+    } else if (!listFiles.empty()) {
+        std::cerr << "Warning: Mismatch between number of list files (" << listFiles.size() 
+                  << ") and image files (" << imageFiles.size() << "). Ignoring list files." << std::endl;
+    }
+
     // get image size
     std::vector<std::pair<uint,uint>> imageSize;
     for(const auto & im : images)
@@ -104,18 +118,25 @@ int main(int argc, char ** argv)
     if(verboseLM) for(uint i=0; i < imageSize.size(); ++i) std::cout << "   image " << i << " : " << imageSize[i].first << " x " << imageSize[i].second << std::endl;
 
     if(H.empty()) {
-        // Get SurfPoints
-        std::cout << "Find Surf-Points ..." << std::endl;
-        SurfGenerator surferboi;
-        if (!roiParams.empty()) {
-            correspondences = surferboi.CreateSurfPoints(images, surferboi.computeROI(imageSize[0].first, imageSize[0].second, roiParams));
-        }
-        else {
-            correspondences = surferboi.CreateSurfPoints(images);
+        if (correspondences.empty()) {
+            // Get SurfPoints
+            std::cout << "Find Surf-Points ..." << std::endl;
+            SurfGenerator surferboi;
+            if (!roiParams.empty()) {
+                correspondences = surferboi.CreateSurfPoints(images, surferboi.computeROI(imageSize[0].first, imageSize[0].second, roiParams));
+            }
+            else {
+                correspondences = surferboi.CreateSurfPoints(images);
+            }
         }
 
         // load (or compute by yourself) point correspondances
         if(verboseLM) for(const auto &vec_list : correspondences) std::cout << "----- nb points: " << vec_list.rows() << std::endl << vec_list << std::endl << std::endl;
+
+        // Save correspondences
+        for(size_t i=0; i<correspondences.size(); ++i) {
+             save_point_correspondances(stringEnumerator(outputPath + "points_", i, 2, ".list"), correspondences[i]);
+        }
 
         // image rectification
         std::cout << correspondences[0].rows() << " correspondences" << std::endl;

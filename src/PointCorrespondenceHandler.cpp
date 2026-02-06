@@ -1,9 +1,9 @@
 #include <fstream>
 #include <iostream>
 
-#include "PointCorrespondanceLoader.hpp"
+#include "PointCorrespondenceHandler.hpp"
 
-Eigen::MatrixXd load_point_corrspondances(const std::string &filename){
+Eigen::MatrixXd load_point_correspondences(const std::string &filename){
 
     //open the file
     std::ifstream myfile;
@@ -31,5 +31,23 @@ Eigen::MatrixXd load_point_corrspondances(const std::string &filename){
     myfile.close();
 
     return points;
+}
+
+void save_point_correspondences(const std::string &filename, const Eigen::MatrixXd &points){
+    std::ofstream myfile;
+    myfile.open(filename, std::ios::out | std::ios::trunc);
+
+    if(!myfile.is_open()){
+        std::cerr << "error: can not open file: " << filename << std::endl;
+        return;
+    }
+
+    myfile << points.rows() << "\n";
+
+    for(int i=0; i<points.rows(); ++i){
+        myfile << points(i,0) << " " << points(i,1) << " " << points(i,2) << "\n";
+    }
+
+    myfile.close();
 }
 
