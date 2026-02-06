@@ -10,7 +10,7 @@
 #include <Eigen/Dense>
 
 #include "StringEnumerator.hpp"
-#include "PointCorrespondanceHandler.hpp"
+#include "PointCorrespondenceHandler.hpp"
 #include "MultiRectification.hpp"
 #include "HomographyHandler.hpp"
 #include "SurfGenerator.hpp"
@@ -103,7 +103,7 @@ int main(int argc, char ** argv)
     if (listFiles.size() == imageFiles.size()) {
         for (const auto& listFile : listFiles) {
             std::cout << "Loading points from: " << listFile << std::endl;
-            correspondences.push_back(load_point_correspondances(listFile)); // Use implementation from PointCorrespondanceHandler
+            correspondences.push_back(load_point_correspondences(listFile));
         }
         std::cout << "Loaded " << correspondences.size() << " correspondence sets from list files." << std::endl;
     } else if (!listFiles.empty()) {
@@ -130,12 +130,12 @@ int main(int argc, char ** argv)
             }
         }
 
-        // load (or compute by yourself) point correspondances
+        // load (or compute by yourself) point correspondences
         if(verboseLM) for(const auto &vec_list : correspondences) std::cout << "----- nb points: " << vec_list.rows() << std::endl << vec_list << std::endl << std::endl;
 
         // Save correspondences
         for(size_t i=0; i<correspondences.size(); ++i) {
-             save_point_correspondances(stringEnumerator(outputPath + "points_", i, 2, ".list"), correspondences[i]);
+             save_point_correspondences(stringEnumerator(outputPath + "points_", i, 2, ".list"), correspondences[i]);
         }
 
         // image rectification
