@@ -17,7 +17,6 @@ struct GpuOptimizationData {
     // Point data (resident throughout optimization)
     double *d_pointsX = nullptr;
     double *d_pointsY = nullptr;
-
     double *d_partialErrors = nullptr;
     
     // Homographies (computed and reused each iteration)
@@ -60,7 +59,6 @@ struct GpuOptimizationData {
     // General data, no upload to GPU mem
     int nbPoints = 0;
     int nbImages = 0;
-    int nbParams = 0;
 
     void uploadCorrespondences(const std::vector<Eigen::MatrixXd>& correspondences);
     void uploadImageDimensions(const std::vector<double>& widths, const std::vector<double>& heights);

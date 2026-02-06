@@ -271,7 +271,6 @@ void computeErrorKernel(
 
     partialErrors[i] = computePointSqError(pointsX, pointsY, s_homs, nbImages, i, lambda);
 }
-#pragma endregion
 
 __global__
 void computeResidualsKernel(
@@ -568,7 +567,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     verbose = statVerbose;
     statisticNbIterations = statisticNbJacobianComputations = statisticsNbInnerIterations = 0;
 
-    // Upload to/Prepare GPUMem
+    // Upload to GPUMem
     gpuData.uploadCorrespondences(correspondences);
 
     // Prepare buffers
@@ -707,7 +706,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
                 lambda *= 10.0;
                 accepted = false;
             }
-            return 1;
 
             ++counter;
             if(counter > 100){
