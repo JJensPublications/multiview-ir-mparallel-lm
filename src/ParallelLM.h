@@ -2,31 +2,69 @@
 #define ParallelLM_h
 
 #define CUDA_LM_ERROR
+#define CUDA_LM_SOLVE
 
 #pragma once
 #include <Eigen/Dense>
 
+#ifdef CUDA_LM_SOLVE
+#include <cusolverDn.h>
+#endif
+
 struct GpuOptimizationData {
+    const std::vector<Eigen::MatrixXd> stored_correspondences;
+    
+    // Point data (resident throughout optimization)
     double *d_pointsX = nullptr;
     double *d_pointsY = nullptr;
 
     double *d_partialErrors = nullptr;
+    
+    // Homographies (computed and reused each iteration)
+    double *d_homographies = nullptr;  // All homographies: nbImages * 9
+    
+    // Image dimensions
+    double *d_imageWidths = nullptr;
+    double *d_imageHeights = nullptr;
+    
+    // Jacobian computation buffers (reused for all parameters)
+    double *d_params = nullptr;
+    double *d_perturbedParams = nullptr;
+    double *d_baseHoms = nullptr;
+    double *d_perturbedHoms = nullptr;
+    double *d_blockResults = nullptr;
+    
+    // Full Jacobian / Hessian buffers
+    double *d_JacobianT = nullptr; // N_params * M_points (Transposed for coalescing)
+    double *d_Residuals = nullptr; // M_points
+    double *d_JtJ = nullptr;       // N_params * N_params
+    double *d_Jtr = nullptr;       // N_params
 
-    double* d_params = nullptr;        // Current parameter vector
-    double* d_Hessian = nullptr;      // The P x P matrix (J^T * J)
-    double* d_Gradient = nullptr;      // The P x 1 vector (J^T * epsilon)
+#ifdef CUDA_LM_SOLVE
+    cusolverDnHandle_t solverHandle = nullptr;
+    double* d_systemMatrix = nullptr; // NxN workspace
+    double* d_delta = nullptr;        // N solution
+    int* d_solverInfo = nullptr;
+    void* d_solverWork = nullptr;
+    size_t solverWorkSize = 0;
+#endif
 
-    double* d_heights = nullptr;
-    double* d_widths = nullptr;
-
+    int pointBlocks = 0;  // Cached for Jacobian computation
+    
+    // Batched Jacobian buffers (4 parallel streams)
+    static const int BATCH_SIZE = 4;
+    double *d_perturbedParams_batch[BATCH_SIZE] = {nullptr};
+    double *d_perturbedHoms_batch[BATCH_SIZE] = {nullptr};
+    double *d_blockResults_batch[BATCH_SIZE] = {nullptr};
+    
+    // General data, no upload to GPU mem
     int nbPoints = 0;
     int nbImages = 0;
     int nbParams = 0;
 
     void uploadCorrespondences(const std::vector<Eigen::MatrixXd>& correspondences);
-    void uploadMetadata(const Eigen::VectorXd& widths, const Eigen::VectorXd& heights);
-    void initSolverMemory(int pCount);
-    void updateParams(const Eigen::VectorXd& h_params);
+    void uploadImageDimensions(const std::vector<double>& widths, const std::vector<double>& heights);
+    void allocateJacobianBuffers(int nbImages, int nbPoints, int pointThreadsPerBlock);
 
     ~GpuOptimizationData();
 };
@@ -34,6 +72,7 @@ struct GpuOptimizationData {
 class ParallelLM
 {
 protected :
+    GpuOptimizationData gpuData;
     std::vector<Eigen::MatrixXd> correspondences;
     Eigen::VectorXd imageWidth;
     Eigen::VectorXd imageHeight;
@@ -45,16 +84,24 @@ public:
                     const Eigen::VectorXd imageWidths, const Eigen::VectorXd imageHeights,
                     const unsigned int referenceImageId = 0);
     ~ParallelLM() {}
+
     // This will be/start our orchestator
     int minimize(Eigen::VectorXd &a, const double &X, const unsigned int nbMaxIterations, const bool statVerbose = true);
 
 protected:
-    double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies);
-    void computeNormalEquations(const Eigen::VectorXd &params, Eigen::MatrixXd &H, Eigen::VectorXd &g, GpuOptimizationData gpuData);
+    double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies, double* d_overrideHomographies = nullptr);
+
     void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
-
-
+    void computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr);
+    
     void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
+    void computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H);
+    void computeHomographiesGPUDevice(double* d_params, double* d_homographies);
+
+#ifdef CUDA_LM_SOLVE
+    void solveSystemGPU(int paramSize, double lambda);
+#endif
+
     void computeKR(const Eigen::VectorXd &x, 
              std::vector<Eigen::Matrix3d> &Koriginal,
              std::vector<Eigen::Matrix3d> &Knew,
@@ -70,15 +117,7 @@ protected:
     std::string statistics(const std::string &convergence, const double &initErr, const double &finalErr)const;
     void errorStat(const Eigen::VectorXd &vecError, const Eigen::VectorXd &targetError) const; 
 
-    // We do NOT need:
-    // lMJacobian_A -> Needs to be computed on GPU -> Kernel(function)
-    // lMCheckImprovement -> Needs to be computed on GPU -> Kernel
-    
-    void test();
 
-    GpuOptimizationData gpuData;
-
-    // Some stats. Dunno where we will put these yet so lets put them here first
     unsigned int statisticNbIterations;
     unsigned int statisticNbJacobianComputations; // Will have to be seen if this is actually applicable
     unsigned int statisticsNbInnerIterations;
