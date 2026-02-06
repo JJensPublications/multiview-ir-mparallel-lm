@@ -25,8 +25,6 @@ namespace fs = std::filesystem;
 
 int main(int argc, char ** argv)
 {
-    LOG::InitializeLogFile();
-    CUDA::Initialize();
     Timer totalTimer;
     totalTimer.Reset();
 
@@ -63,6 +61,10 @@ int main(int argc, char ** argv)
         std::cout << "Usage: " << argv[0] << " <inputPath> <outputPath>" << std::endl;
         return 1;
     }
+
+    LOG::InitializeLogFile(outputPath);
+    CUDA::Initialize();
+
     std::cout << "Input path: " << inputPath << std::endl;
     std::cout << "Output path: " << outputPath << std::endl;
 

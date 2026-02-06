@@ -2,9 +2,10 @@
 
 std::ofstream LOG::LogFile;
 
-void LOG::InitializeLogFile()
+void LOG::InitializeLogFile(const std::string& outputFolder)
 {
-    LogFile.open(RES(OUTPUT_FOLDER "logfile.txt"));
+    std::filesystem::create_directories(outputFolder);
+    LogFile.open(outputFolder + "log.txt");
 }
 
 int RES::_cwd = 0;

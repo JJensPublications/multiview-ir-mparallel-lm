@@ -21,9 +21,12 @@
 #define log_msg(...)    LOG::MESSAGE(__VA_ARGS__)
 #define log_err(...)    LOG::ERR  (__VA_ARGS__)
 
+#define DATA_FOLDER   "data/"
+#define OUTPUT_FOLDER "output/"
+
 struct LOG
 {
-    static void InitializeLogFile();
+    static void InitializeLogFile(const std::string& outputFolder = OUTPUT_FOLDER);
     static std::ofstream LogFile;
 
     template <typename... Args>
@@ -79,6 +82,3 @@ struct CUDA
 {
     static void Initialize();
 };
-
-#define DATA_FOLDER   "data/"
-#define OUTPUT_FOLDER "output/"
