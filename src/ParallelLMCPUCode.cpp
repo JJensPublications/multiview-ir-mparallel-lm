@@ -12,7 +12,6 @@ ParallelLM::ParallelLM( const std::vector<Eigen::MatrixXd> &PointCorresp,
 #pragma region Jacobi CPU
 // Note: This isn't optimized
 // Also: This will call the GPU error computation if CUDA_LM_ERROR is defined
-// TODO add toggle for GPU homographies
 void ParallelLM::computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi)
 {
     // statistic

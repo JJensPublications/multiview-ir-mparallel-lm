@@ -603,7 +603,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     Eigen::MatrixXd jacobi(1,params.size());
     computeJacobi(params, jacobi);
 
-    // TODO2 This seems... odd - we need to do N later again. Maybe parallel?
     Eigen::MatrixXd N(jacobi.transpose()*jacobi);
     double average = 0.0;
     for(unsigned int i=0; i<N.rows(); ++i)
@@ -639,7 +638,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         bool accepted = false; // true if an iteration makes improvement
         do{
             // find delta
-            // TODO4 parallel solver (also: this is inefficient as hell as we compute jtranspose*j twice here, and another time earlier. what.)
             Eigen::VectorXd delta(params.size());
             Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
             Id.setIdentity();
@@ -671,7 +669,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             {
                 lambda *= 10.0;
                 accepted = false;
-                // TODO track this better
             }
 
             // counter
