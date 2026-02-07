@@ -2,8 +2,8 @@
 #define ParallelLM_h
 
 #define CUDA_LM_HOMOGRAPHIES    // Can be turned on independently
-//#define CUDA_LM_JACOBI        // Can only be turned on if CUDA_LM_HOMOGRAPHIES is on, as it relies on the GPU homography computation
-//#define CUDA_LM_SOLVE         // Can only be turned on if CUDA_LM_JACOBI and CUDA_LM_HOMOGRAPHIES are on, as it relies on the GPU Jacobian computation
+#define CUDA_LM_JACOBI        // Can only be turned on if CUDA_LM_HOMOGRAPHIES is on, as it relies on the GPU homography computation
+#define CUDA_LM_SOLVE         // Can only be turned on if CUDA_LM_JACOBI and CUDA_LM_HOMOGRAPHIES are on, as it relies on the GPU Jacobian computation
 
 #pragma once
 #include <Eigen/Dense>
@@ -102,7 +102,7 @@ protected:
 
     void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
 #ifdef CUDA_LM_JACOBI
-    void computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr);
+    void computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr, bool paramsOnGPU = false);
 #endif
     
     void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;

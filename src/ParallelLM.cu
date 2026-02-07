@@ -321,6 +321,14 @@ void computeHomographiesKernel(
 #pragma region Kernels: Jacobian 
 
 #ifdef CUDA_LM_JACOBI
+// Perturb one parameter for Jacobian calculation
+__global__ void perturbParamKernel(double* params, int paramIdx)
+{
+    double val = params[paramIdx];
+    double delta = fmax(fmin(fabs(val)*1.0e-4, 1.0e-6), 1.0e-13); // cf multiple view geometry
+    params[paramIdx] = val + delta;
+}
+
 // Fills one row of the Transposed Jacobian (one column of J)
 // Corresponds to derivatives of all points w.r.t one parameter
 __global__
@@ -329,11 +337,11 @@ void computeJacobianColumnKernel(
     const double* __restrict__ pointsY,
     const double* __restrict__ baseHomographies,
     const double* __restrict__ perturbedHomographies,
+    const double* __restrict__ params, // Added to compute delta on GPU
     double* __restrict__ jacobianT, // N_params * nbPoints
     int nbImages,
     int nbPoints,
     int paramIdx,
-    double delta,
     double lambda)
 {
     extern __shared__ double s_data[];
@@ -357,6 +365,9 @@ void computeJacobianColumnKernel(
     double r_base = sqrt(max(1e-20, baseErr));
     double r_pert = sqrt(max(1e-20, pertErr));
     
+    double val = params[paramIdx];
+    double delta = fmax(fmin(fabs(val)*1.0e-4, 1.0e-6), 1.0e-13);
+
     double deriv = (r_pert - r_base) / delta;
     
     // Store in Transposed Jacobian (Row = paramIdx)
@@ -467,7 +478,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 
         // Recompute Jacobian/Gradient if we accepted a step
         if (iter > 0) {
-            computeJtJAndGradientGPU(params, JtJ, Jtr);
+            computeJtJAndGradientGPU(params, JtJ, Jtr, true);
             rawError = computeError(gpuData, emptyHomographies);
         }
         
@@ -504,9 +515,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
                  // Promote Trial to Accepted
                  cudaMemcpy(gpuData.d_params, gpuData.d_perturbedParams, params.size() * sizeof(double), cudaMemcpyDeviceToDevice);
                  cudaMemcpy(gpuData.d_baseHoms, gpuData.d_perturbedHoms, nbImages * 9 * sizeof(double), cudaMemcpyDeviceToDevice);
-                 
-                 // Sync Back to Host Params (Needed for outer loop JtJ check or result return)
-                 cudaMemcpy(params.data(), gpuData.d_params, params.size() * sizeof(double), cudaMemcpyDeviceToHost);
                  accepted = true;
              }
              else 
@@ -518,6 +526,8 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
              ++counter;
              if(counter > 100){
                 log_msg("{}", statistics("true", initialError, (rawError-goal)));
+                // Sync Back to Host Params before returning
+                cudaMemcpy(params.data(), gpuData.d_params, params.size() * sizeof(double), cudaMemcpyDeviceToHost);
                 return 1;
             }
             ++statisticsNbInnerIterations;
@@ -579,6 +589,10 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     }
 
     log_msg("{}", statistics("false", initialError, (newError-goal)));
+#ifdef CUDA_LM_SOLVE
+    // Sync Back to Host Params before returning
+    cudaMemcpy(params.data(), gpuData.d_params, params.size() * sizeof(double), cudaMemcpyDeviceToHost);
+#endif
     return 1;
 #else
     // Init Error
@@ -746,7 +760,7 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
 
 #ifdef CUDA_LM_JACOBI
 #pragma region Jacobian/Hessian Orchestrator
-void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr)
+void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr, bool paramsOnGPU)
 {
     ++statisticNbJacobianComputations;
     double lambda = 0.01;
@@ -755,10 +769,12 @@ void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::
     gpuData.allocateJacobianBuffers(nbImages, gpuData.nbPoints, pointThreadsPerBlock);
     
     // Upload params
-    cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
-    
-    // 1. Compute Base Homographies
-    computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
+    if (!paramsOnGPU) {
+        cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
+        
+        // 1. Compute Base Homographies
+        computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
+    }
     
     // 2. Compute Base Residuals (for Gradient)
     int blocks = (gpuData.nbPoints + pointThreadsPerBlock - 1) / pointThreadsPerBlock;
@@ -783,15 +799,13 @@ void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::
         
         for(int b = 0; b < batchSize; b++) {
             unsigned int paramIdx = batchStart + b;
-            double delta = std::max(std::min(std::fabs(params[paramIdx])*1.0e-4,1.0e-6),1.0e-13);
             
             // Prepare perturbed params for this stream
             cudaMemcpyAsync(gpuData.d_perturbedParams_batch[b], gpuData.d_params, 
                            params.size() * sizeof(double), cudaMemcpyDeviceToDevice, streams[b]);
             
-            double perturbedVal = params[paramIdx] + delta;
-            cudaMemcpyAsync(gpuData.d_perturbedParams_batch[b] + paramIdx, &perturbedVal, 
-                           sizeof(double), cudaMemcpyHostToDevice, streams[b]);
+            // Perturb value on GPU (replaces host-side calc + upload)
+            perturbParamKernel<<<1, 1, 0, streams[b]>>>(gpuData.d_perturbedParams_batch[b], paramIdx);
             
             // Compute perturbed homographies
             // Calling kernel directly because we are in streams
@@ -804,8 +818,9 @@ void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::
             computeJacobianColumnKernel<<<blocks, pointThreadsPerBlock, jacSharedMem, streams[b]>>>(
                 gpuData.d_pointsX, gpuData.d_pointsY,
                 gpuData.d_baseHoms, gpuData.d_perturbedHoms_batch[b],
+                gpuData.d_params,
                 gpuData.d_JacobianT,
-                nbImages, gpuData.nbPoints, paramIdx, delta, lambda
+                nbImages, gpuData.nbPoints, paramIdx, lambda
             );
         }
     }
