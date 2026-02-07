@@ -16,7 +16,7 @@ void GpuOptimizationData::uploadCorrespondences(const std::vector<Eigen::MatrixX
 
     cudaMalloc(&d_pointsX, totalElements * sizeof(double));
     cudaMalloc(&d_pointsY, totalElements * sizeof(double));
-    cudaMalloc(&d_partialErrors, nbPoints * sizeof(double));
+    cudaMalloc(&d_totalError, sizeof(double));
 
     cudaMemcpy(d_pointsX, h_x.data(), totalElements * sizeof(double), cudaMemcpyHostToDevice);
     cudaMemcpy(d_pointsY, h_y.data(), totalElements * sizeof(double), cudaMemcpyHostToDevice);
@@ -97,7 +97,7 @@ void GpuOptimizationData::allocateJacobianBuffers(int nbImagesParam, int nbPoint
 GpuOptimizationData::~GpuOptimizationData() {
     if(d_pointsX) cudaFree(d_pointsX);
     if(d_pointsY) cudaFree(d_pointsY);
-    if(d_partialErrors) cudaFree(d_partialErrors);
+    if(d_totalError) cudaFree(d_totalError);
     if(d_homographies) cudaFree(d_homographies);
     if(d_imageWidths) cudaFree(d_imageWidths);
     if(d_imageHeights) cudaFree(d_imageHeights);

@@ -1,8 +1,6 @@
 #include "ParallelLM.h"
 
 #include <string.h>
-#include <thrust/device_ptr.h>
-#include <thrust/reduce.h>
 
 #include "../common/utils_cuda.h"
 
@@ -107,21 +105,41 @@ void computeErrorKernel(
     const double* __restrict__ pointsX, 
     const double* __restrict__ pointsY,
     const double* __restrict__ homographies,
-    double* __restrict__ partialErrors,
+    double* __restrict__ totalError,
     int nbImages, 
     int nbPoints, 
     double lambda) 
 {
-    extern __shared__ double s_homs[];
+    extern __shared__ double s_data[];
+    double* s_homs = s_data;
+    // Reduction buffer starts after homographies
+    double* s_reduce = s_data + nbImages * 9;
+
     for (int t = threadIdx.x; t < nbImages * 9; t += blockDim.x) {
         s_homs[t] = homographies[t];
     }
     __syncthreads();
 
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= nbPoints) return;
-
-    partialErrors[i] = computePointSqError(pointsX, pointsY, s_homs, nbImages, i, lambda);
+    double val = 0.0;
+    if (i < nbPoints) {
+        val = computePointSqError(pointsX, pointsY, s_homs, nbImages, i, lambda);
+    }
+    
+    // Block Reduction
+    s_reduce[threadIdx.x] = val;
+    __syncthreads();
+    
+    for (unsigned int s = blockDim.x / 2; s > 0; s/=2) {
+        if (threadIdx.x < s) {
+            s_reduce[threadIdx.x] += s_reduce[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    
+    if (threadIdx.x == 0) {
+        atomicAdd(totalError, s_reduce[0]);
+    }
 }
 
 __global__
@@ -740,19 +758,23 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
 
     int threadsPerBlock = 256;
     int blocks = (data.nbPoints + threadsPerBlock - 1) / threadsPerBlock;
-    size_t sharedMemSize = data.nbImages * 9 * sizeof(double);
+    // Shared mem: Homographies + Block Reduction Buffer
+    size_t sharedMemSize = (data.nbImages * 9 + threadsPerBlock) * sizeof(double);
+
+    // Reset accumulator
+    GPU_ERRCHK(cudaMemset(data.d_totalError, 0, sizeof(double)));
 
     computeErrorKernel<<<blocks, threadsPerBlock, sharedMemSize>>>(
         data.d_pointsX, data.d_pointsY, data.d_homographies, 
-        data.d_partialErrors, data.nbImages, data.nbPoints, lambda
+        data.d_totalError, data.nbImages, data.nbPoints, lambda
     );
 
     // Check for launch errors
     GPU_ERRCHK(cudaPeekAtLastError());
     GPU_ERRCHK(cudaDeviceSynchronize());
 
-    thrust::device_ptr<double> ptr(data.d_partialErrors);
-    double totalError = thrust::reduce(ptr, ptr + data.nbPoints);
+    double totalError = 0;
+    GPU_ERRCHK(cudaMemcpy(&totalError, data.d_totalError, sizeof(double), cudaMemcpyDeviceToHost));
 
     return totalError;
 }
