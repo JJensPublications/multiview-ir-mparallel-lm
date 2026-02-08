@@ -63,7 +63,7 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
 
       Eigen::MatrixXd Id(J.transpose()*J);
       Id.setIdentity();
-      delta_a = (J.transpose()*J + lambda*Id).jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(J.transpose()*epsilon);
+      delta_a = (J.transpose()*J + lambda*Id).ldlt().solve(J.transpose()*epsilon);
       // update parameters
       Eigen::VectorXd a2(a + delta_a);
 

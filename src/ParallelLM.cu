@@ -471,7 +471,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 #endif
 
     // Initial Error
-    // TODO figure out this d_baseHoms
     std::vector<Eigen::Matrix3d> emptyHomographies;
     double rawError = computeError(gpuData, emptyHomographies); // Uses d_baseHoms
     double initialError = rawError - goal;
@@ -673,7 +672,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             Eigen::VectorXd delta(params.size());
             Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
             Id.setIdentity();
-            delta = (jacobi.transpose()*jacobi + lambda*Id).jacobiSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(jacobi.transpose()*epsilon);
+            delta = (jacobi.transpose()*jacobi + lambda*Id).ldlt().solve(jacobi.transpose()*epsilon);
 
             // update parameters
             Eigen::VectorXd newParams(params + delta);
