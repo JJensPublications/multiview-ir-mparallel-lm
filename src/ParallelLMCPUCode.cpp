@@ -9,60 +9,6 @@ ParallelLM::ParallelLM( const std::vector<Eigen::MatrixXd> &PointCorresp,
                             referenceImage(referenceImageId), 
                             nbImages(correspondences.size()){}
 
-#ifdef FULL_CPU_JACOBIAN
-void ParallelLM::computeResidualJacobian(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi, const Eigen::VectorXd &currentResiduals)
-{
-  // statistic
-  ++statisticNbJacobianComputations;
-
-  Eigen::VectorXd tempParams(params);
-
-  // can be computed column per column
-  for(unsigned int j=0; j<params.size(); ++j)
-  {
-    double delta = std::max(std::min(std::fabs(params[j])*1.0e-4,1.0e-6),1.0e-13); // cf multiple view geometry, 2nd ed., page 602
-
-    tempParams = params;
-    tempParams[j] += delta;                  // P'[j] = P[j] + delta
-    
-    std::vector<Eigen::Matrix3d> leDifferentHomographies(nbImages);
-    computeHomographies(tempParams, leDifferentHomographies);
-    
-    Eigen::VectorXd resTmp = computeResiduals(leDifferentHomographies);
-    jacobi.col(j) = (resTmp - currentResiduals) / delta;
-  }
-}
-#endif
-
-#pragma region Jacobi CPU
-// Note: This isn't optimized
-// Also: This will call the GPU error computation if CUDA_LM_ERROR is defined
-void ParallelLM::computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi, double Xcurrent)
-{
-    // statistic
-    ++statisticNbJacobianComputations;
-
-    // Jacobian computation
-    Eigen::VectorXd tempParams(params);
-
-    // can be computed column per column
-    for(unsigned int j=0; j<params.size(); ++j)
-    {
-        double delta = std::max(std::min(std::fabs(params[j])*1.0e-4,1.0e-6),1.0e-13); // cf multiple view geometry, 2nd ed., page 602
-
-        tempParams = params;
-        tempParams[j] += delta;                  // P'[j] = P[j] + delta
-        
-        std::vector<Eigen::Matrix3d> leDifferentHomographies(nbImages);
-        computeHomographies(tempParams, leDifferentHomographies);
-        double Xtmp = computeError(gpuData, leDifferentHomographies);// f(P')
-
-        Xtmp = (Xtmp - Xcurrent) / delta;  // for every line i : dX_i/da_j
-
-        jacobi.col(j)[0] = Xtmp;
-    }
-}
-#pragma endregion
 
 #pragma region Homographies CPU
 // CPU for now

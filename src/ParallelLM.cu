@@ -956,6 +956,97 @@ void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::
 #pragma endregion
 #endif
 
+#pragma region CPU Jacobi
+// Here as it might use GPU homographies
+#ifdef FULL_CPU_JACOBIAN
+void ParallelLM::computeResidualJacobian(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi, const Eigen::VectorXd &currentResiduals)
+{
+  // statistic
+  ++statisticNbJacobianComputations;
+
+  Eigen::VectorXd tempParams(params);
+
+  // can be computed column per column
+  for(unsigned int j=0; j<params.size(); ++j)
+  {
+    double delta = std::max(std::min(std::fabs(params[j])*1.0e-4,1.0e-6),1.0e-13); // cf multiple view geometry, 2nd ed., page 602
+
+    tempParams = params;
+    tempParams[j] += delta;                  // P'[j] = P[j] + delta
+    
+    std::vector<Eigen::Matrix3d> leDifferentHomographies(nbImages);
+
+#ifdef CUDA_LM_HOMOGRAPHIES
+    // GPU Path
+    if (!gpuData.d_params) GPU_ERRCHK(cudaMalloc(&gpuData.d_params, params.size() * sizeof(double)));
+    if (!gpuData.d_perturbedHoms) GPU_ERRCHK(cudaMalloc(&gpuData.d_perturbedHoms, nbImages * 9 * sizeof(double)));
+
+    GPU_ERRCHK(cudaMemcpy(gpuData.d_params, tempParams.data(), tempParams.size() * sizeof(double), cudaMemcpyHostToDevice));
+    
+    computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_perturbedHoms);
+
+    // Download homographies for computeResiduals (CPU)
+    std::vector<double> h_homs(nbImages * 9);
+    GPU_ERRCHK(cudaMemcpy(h_homs.data(), gpuData.d_perturbedHoms, nbImages * 9 * sizeof(double), cudaMemcpyDeviceToHost));
+    
+    for(unsigned int i=0; i<nbImages; ++i) {
+        // Map row-major GPU result to Eigen matrix
+        Eigen::Matrix<double, 3, 3, Eigen::RowMajor> H_row = Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(&h_homs[i*9]);
+        leDifferentHomographies[i] = H_row;
+    }
+#else
+    computeHomographies(tempParams, leDifferentHomographies);
+#endif
+    
+    Eigen::VectorXd resTmp = computeResiduals(leDifferentHomographies);
+    jacobi.col(j) = (resTmp - currentResiduals) / delta;
+  }
+}
+#endif
+
+// Note: This isn't optimized
+void ParallelLM::computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi, double Xcurrent)
+{
+    // statistic
+    ++statisticNbJacobianComputations;
+
+    // Jacobian computation
+    Eigen::VectorXd tempParams(params);
+
+    // can be computed column per column
+    for(unsigned int j=0; j<params.size(); ++j)
+    {
+        double delta = std::max(std::min(std::fabs(params[j])*1.0e-4,1.0e-6),1.0e-13); // cf multiple view geometry, 2nd ed., page 602
+
+        tempParams = params;
+        tempParams[j] += delta;                  // P'[j] = P[j] + delta
+        
+        double Xtmp;
+        std::vector<Eigen::Matrix3d> leDifferentHomographies(nbImages);
+
+#ifdef CUDA_LM_HOMOGRAPHIES
+        // GPU Path
+        if (!gpuData.d_params) GPU_ERRCHK(cudaMalloc(&gpuData.d_params, params.size() * sizeof(double)));
+        // We can reuse d_perturbedHoms for the temporary calculation
+        if (!gpuData.d_perturbedHoms) GPU_ERRCHK(cudaMalloc(&gpuData.d_perturbedHoms, nbImages * 9 * sizeof(double)));
+
+        GPU_ERRCHK(cudaMemcpy(gpuData.d_params, tempParams.data(), tempParams.size() * sizeof(double), cudaMemcpyHostToDevice));
+        computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_perturbedHoms);
+        
+        // Pass empty cpu vector, and the GPU homography pointer (pass as override)
+        Xtmp = computeError(gpuData, leDifferentHomographies, gpuData.d_perturbedHoms);
+#else
+        computeHomographies(tempParams, leDifferentHomographies);
+        Xtmp = computeError(gpuData, leDifferentHomographies);// f(P')
+#endif
+
+        Xtmp = (Xtmp - Xcurrent) / delta;  // for every line i : dX_i/da_j
+
+        jacobi.col(j)[0] = Xtmp;
+    }
+}
+#pragma endregion
+
 #ifdef CUDA_LM_HOMOGRAPHIES
 #pragma region Homographies Orchestrator
 // GPU-only homography computation (keeps results on device)

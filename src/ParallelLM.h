@@ -98,7 +98,8 @@ public:
     int minimize(Eigen::VectorXd &a, const double &X, const unsigned int nbMaxIterations, const bool statVerbose = true);
 
 #ifdef FULL_CPU_JACOBIAN
-    Eigen::VectorXd computeResiduals(const std::vector<Eigen::Matrix3d> &homographies) const;
+    Eigen::VectorXd computeResiduals(const std::vector<Eigen::Matrix3d> &homographies);
+    void computeResidualJacobian(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi, const Eigen::VectorXd &currentResiduals);
 #endif
 
 protected:
