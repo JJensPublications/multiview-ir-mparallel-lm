@@ -5,6 +5,24 @@ project(imageRectification LANGUAGES CXX CUDA)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
 
+# options
+option(FULL_CPU_JACOBIAN "Enable full Jacobian computation on CPU" OFF)
+option(USE_OPENMP "Enable OpenMP for CPU parallelism" OFF)
+
+if(FULL_CPU_JACOBIAN)
+    add_compile_definitions(FULL_CPU_JACOBIAN)
+endif()
+
+if(USE_OPENMP)
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+    if(OpenMP_CXX_FOUND)
+        add_compile_definitions(USE_OPENMP)
+        link_libraries(OpenMP::OpenMP_CXX)
+
+        add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>)
+    endif()
+endif()
+
 # find opencv
 set(OpenCV_DIR "C:/OpenCV/")
 find_package(OpenCV REQUIRED)

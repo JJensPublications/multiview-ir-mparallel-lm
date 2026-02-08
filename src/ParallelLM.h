@@ -2,8 +2,8 @@
 #define ParallelLM_h
 
 #define CUDA_LM_HOMOGRAPHIES    // Can be turned on independently
-#define CUDA_LM_JACOBI        // Can only be turned on if CUDA_LM_HOMOGRAPHIES is on, as it relies on the GPU homography computation
-#define CUDA_LM_SOLVE         // Can only be turned on if CUDA_LM_JACOBI and CUDA_LM_HOMOGRAPHIES are on, as it relies on the GPU Jacobian computation
+//#define CUDA_LM_JACOBI        // Can only be turned on if CUDA_LM_HOMOGRAPHIES is on, as it relies on the GPU homography computation
+//#define CUDA_LM_SOLVE         // Can only be turned on if CUDA_LM_JACOBI and CUDA_LM_HOMOGRAPHIES are on, as it relies on the GPU Jacobian computation
 
 #pragma once
 #include <Eigen/Dense>
@@ -61,8 +61,8 @@ struct GpuOptimizationData {
 
     int pointBlocks = 0;  // Cached for Jacobian computation
     
-    // Batched Jacobian buffers (4 parallel streams)
-    static const int BATCH_SIZE = 4;
+    // Batched Jacobian buffers
+    static const int BATCH_SIZE = 32;
     double *d_perturbedParams_batch[BATCH_SIZE] = {nullptr};
     double *d_perturbedHoms_batch[BATCH_SIZE] = {nullptr};
     double *d_blockResults_batch[BATCH_SIZE] = {nullptr};
@@ -96,6 +96,10 @@ public:
 
     // This will be/start our orchestator
     int minimize(Eigen::VectorXd &a, const double &X, const unsigned int nbMaxIterations, const bool statVerbose = true);
+
+#ifdef FULL_CPU_JACOBIAN
+    Eigen::VectorXd computeResiduals(const std::vector<Eigen::Matrix3d> &homographies) const;
+#endif
 
 protected:
     double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies, double* d_overrideHomographies = nullptr);

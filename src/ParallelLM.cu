@@ -472,8 +472,8 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 
     // Initial Error
     std::vector<Eigen::Matrix3d> emptyHomographies;
-    double rawError = computeError(gpuData, emptyHomographies); // Uses d_baseHoms
-    double initialError = rawError - goal;
+    double oldError = computeError(gpuData, emptyHomographies); // Uses d_baseHoms
+    double initialError = oldError - goal;
 
     // Initialize lambda
     // lambda = 1.0e-3 * mean(diag(JtJ));
@@ -483,7 +483,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     double lambda = 1.0e-3 * average/(double)JtJ.rows();
 
     double newError = 0;
-    log_msg("InitError: {:.6g}", rawError);
+    log_msg("InitError: {:.6g}", oldError);
     
     for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
     {
@@ -496,7 +496,6 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         // Recompute Jacobian/Gradient if we accepted a step
         if (iter > 0) {
             computeJtJAndGradientGPU(params, JtJ, Jtr, true);
-            rawError = computeError(gpuData, emptyHomographies);
         }
         
 #ifdef CUDA_LM_SOLVE
@@ -525,9 +524,10 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
              newError = computeError(gpuData, emptyHomographies, gpuData.d_perturbedHoms);
              
              // 5. Evaluate
-             if(newError < rawError) 
+             if(newError < oldError) 
              {
                  lambda /= 10.0;
+                 oldError = newError;
                  
                  // Promote Trial to Accepted
                  cudaMemcpy(gpuData.d_params, gpuData.d_perturbedParams, params.size() * sizeof(double), cudaMemcpyDeviceToDevice);
@@ -542,7 +542,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
              
              ++counter;
              if(counter > 100){
-                log_msg("{}", statistics("true", initialError, (rawError-goal)));
+                log_msg("{}", statistics("true", initialError, (oldError-goal)));
                 // Sync Back to Host Params before returning
                 cudaMemcpy(params.data(), gpuData.d_params, params.size() * sizeof(double), cudaMemcpyDeviceToHost);
                 return 1;
@@ -577,10 +577,11 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             newError = computeError(gpuData, emptyHomographies, gpuData.d_perturbedHoms);
             
             // Check improvement
-            if(newError < rawError) 
+            if(newError < oldError) 
             {
                 lambda /= 10.0;
                 params = newParams;
+                oldError = newError;
                 // Update GPU base params
                 cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice);
                 // Update GPU base homographies
@@ -594,7 +595,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 
             ++counter;
             if(counter > 100){
-                log_msg("{}", statistics("true", initialError, (rawError-goal)));
+                log_msg("{}", statistics("true", initialError, (oldError-goal)));
                 return 1;
             }
             ++statisticsNbInnerIterations;
@@ -605,7 +606,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         ++statisticNbIterations;
     }
 
-    log_msg("{}", statistics("false", initialError, (newError-goal)));
+    log_msg("{}", statistics("false", initialError, (oldError-goal)));
 #ifdef CUDA_LM_SOLVE
     // Sync Back to Host Params before returning
     cudaMemcpy(params.data(), gpuData.d_params, params.size() * sizeof(double), cudaMemcpyDeviceToHost);
@@ -623,13 +624,13 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     std::vector<Eigen::Matrix3d> homographies; // Empty for GPU path
     GPU_ERRCHK(cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice));
     computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
-    double rawError = computeError(gpuData, homographies, gpuData.d_baseHoms);
+    double oldError = computeError(gpuData, homographies, gpuData.d_baseHoms);
 #else
     std::vector<Eigen::Matrix3d> homographies(nbImages);
     computeHomographies(params,homographies);
-    double rawError = computeError(gpuData, homographies);
+    double oldError = computeError(gpuData, homographies);
 #endif
-    double initialError = rawError - goal;
+    double initialError = oldError - goal;
 
     Eigen::MatrixXd jacobi(1,params.size());
     computeJacobi(params, jacobi);
@@ -641,7 +642,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     double lambda = 1.0e-3 * average/(double)N.rows();
 
     double newError = 0;
-    log_msg("InitError: {:.6g}", rawError);
+    log_msg("InitError: {:.6g}", oldError);
     for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
     {
         if (iter % 1000 == 0)
@@ -653,16 +654,8 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         // Error (and jacobi if needed)
         if (iter > 0) {
             computeJacobi(params, jacobi);
-#if defined(CUDA_LM_HOMOGRAPHIES)
-            GPU_ERRCHK(cudaMemcpy(gpuData.d_params, params.data(), params.size() * sizeof(double), cudaMemcpyHostToDevice));
-            computeHomographiesGPUDevice(gpuData.d_params, gpuData.d_baseHoms);
-            rawError = computeError(gpuData, homographies, gpuData.d_baseHoms);
-#else
-            computeHomographies(params,homographies);
-            rawError = computeError(gpuData, homographies);
-#endif
         }
-        double epsilon = goal - rawError;
+        double epsilon = goal - oldError;
 
         // iteration to update lambda if not adapted
         unsigned int counter = 0;
@@ -694,6 +687,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             if(epsilon2 * epsilon2 < epsilon * epsilon) // if better
             {
                 lambda /= 10.0;
+                oldError = newError;
                 params = newParams;
                 accepted = true;
             }else
@@ -705,7 +699,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             // counter
             ++counter;
             if(counter > 100){
-                log_msg("{}", statistics("true", initialError, (rawError-goal)));
+                log_msg("{}", statistics("true", initialError, (oldError-goal)));
                 return 1;
             }
             ++statisticsNbInnerIterations;
@@ -715,7 +709,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         ++statisticNbIterations;
     }
 
-    log_msg("{}", statistics("false", initialError, (newError-goal)));
+    log_msg("{}", statistics("false", initialError, (oldError-goal)));
     return 1;
 #endif
 }
