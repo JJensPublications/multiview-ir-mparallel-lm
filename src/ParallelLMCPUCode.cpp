@@ -12,17 +12,13 @@ ParallelLM::ParallelLM( const std::vector<Eigen::MatrixXd> &PointCorresp,
 #pragma region Jacobi CPU
 // Note: This isn't optimized
 // Also: This will call the GPU error computation if CUDA_LM_ERROR is defined
-void ParallelLM::computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi)
+void ParallelLM::computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi, double Xcurrent)
 {
     // statistic
     ++statisticNbJacobianComputations;
 
     // Jacobian computation
     Eigen::VectorXd tempParams(params);
-
-    std::vector<Eigen::Matrix3d> leHomographies(nbImages);
-    computeHomographies(params, leHomographies);
-    double Xcurrent = computeError(gpuData, leHomographies);
 
     // can be computed column per column
     for(unsigned int j=0; j<params.size(); ++j)

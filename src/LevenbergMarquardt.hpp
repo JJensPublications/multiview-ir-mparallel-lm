@@ -44,7 +44,7 @@ protected :
   /// This function computes the jacobian of 'a'.
   /// This function is not optimized (a lot of 0 are computed for nothing) but can be adapted to every partitioned data.
   /// This algorithm is detailed in the "Multiple View Geometry", Hartley & Zisserman, 2nd edition, page 602-605.
-  void levenbergMarquardtJacobian_A(const Eigen::VectorXd &x, Eigen::MatrixXd &jacobian);
+  void levenbergMarquardtJacobian_A(const Eigen::VectorXd &x, Eigen::MatrixXd &jacobian,  const Eigen::VectorXd &Xcurrent);
 
   ///////////////////////////////////////////////////////////////////////
   /// return true if the error has decreased, false if the error has increased

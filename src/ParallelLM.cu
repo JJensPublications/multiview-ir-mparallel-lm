@@ -633,7 +633,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     double initialError = oldError - goal;
 
     Eigen::MatrixXd jacobi(1,params.size());
-    computeJacobi(params, jacobi);
+    computeJacobi(params, jacobi, oldError);
 
     Eigen::MatrixXd N(jacobi.transpose()*jacobi);
     double average = 0.0;
@@ -653,7 +653,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 
         // Error (and jacobi if needed)
         if (iter > 0) {
-            computeJacobi(params, jacobi);
+            computeJacobi(params, jacobi, oldError);
         }
         double epsilon = goal - oldError;
 

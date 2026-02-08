@@ -20,15 +20,15 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
 
   // statistic reset
   statisticNbIterations = statisticsNbInnerIterations = statisticNbJacobianComputations = 0;
-  Eigen::VectorXd initialError(error(a)-X);
+  Eigen::VectorXd oldError = error(a);
+  Eigen::VectorXd initialError(oldError-X);
   double newError = 0.0;
-  double rawError = initialError.norm();
 
   // Jacobian matrix for 'a'
   Eigen::MatrixXd J(X.size(),a.size());
 
   // compute the jacobian
-  levenbergMarquardtJacobian_A(a,J);
+  levenbergMarquardtJacobian_A(a,J, oldError);
 
   // lambda parameter : decides if LM is a Gauss-Newton method or a gradient descent method.
   // lambda = 1.0e-3 x average of diag(N=J^T.J)  is a typical starting value.
@@ -38,7 +38,7 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
     average += N(i,i);
   double lambda = 1.0e-3 * average/(double)N.rows();
 
-  log_msg("InitError: {:.6g}", rawError);
+  log_msg("InitError: {:.6g}", initialError.norm());
   // start the iterative process
   for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
   {
@@ -48,10 +48,10 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
       if (iter != 0) log_msg("NewError: {:.6g}", newError);
     }
     // compute the jacobian
-    levenbergMarquardtJacobian_A(a,J);
+    levenbergMarquardtJacobian_A(a,J, oldError);
 
     // error vector
-    Eigen::VectorXd epsilon(X-error(a));
+    Eigen::VectorXd epsilon(X-oldError);
 
     // iteration to update lambda if not adapted
     unsigned int counter = 0;
@@ -68,7 +68,8 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
       Eigen::VectorXd a2(a + delta_a);
 
       // compute new error vector
-      Eigen::VectorXd epsilon2(X-error(a2));
+      Eigen::VectorXd newErrorVec = error(a2);
+      Eigen::VectorXd epsilon2(X-newErrorVec);
 
       // compare error
       if(levenbergMarquardtCheckImprovement(epsilon, epsilon2) == true) // if better
@@ -76,6 +77,7 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
         lambda /= 10.0;
         a = a2;
         accepted = true;
+        oldError = newErrorVec;
         newError = epsilon2.norm();
       }else
       {
@@ -109,14 +111,13 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
 /// This function computes the jacobian of 'a'.
 /// This function is not optimized (a lot of 0 are computed for nothing) but can be adapted to every partitioned data.
 /// This algorithm is detailed in the "Multiple View Geometry", Hartley & Zisserman, 2nd edition, page 602-605.
-void LevenbergMarquardt::levenbergMarquardtJacobian_A(const Eigen::VectorXd &a, Eigen::MatrixXd &jacobian_A)
+void LevenbergMarquardt::levenbergMarquardtJacobian_A(const Eigen::VectorXd &a, Eigen::MatrixXd &jacobian_A, const Eigen::VectorXd &Xcurrent)
 {
   // statistic
   ++statisticNbJacobianComputations;
 
   // Jacobian computation
   Eigen::VectorXd aTmp(a);
-  Eigen::VectorXd Xcurrent = error(a);
 
   // can be computed column per column
   for(unsigned int j=0; j<a.size(); ++j)

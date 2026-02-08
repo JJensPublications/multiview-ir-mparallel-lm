@@ -223,6 +223,13 @@ int MultiRectification::minimize(std::vector<Eigen::Matrix3d> &H, std::vector<Ei
 
   // minimization process
   Timer minimizeTimer;
+#ifdef FULL_CPU_JACOBIAN
+  log_msg("Using Full CPU Jacobian");
+#endif
+#ifdef USE_OPENMP
+  log_msg("Using OpenMP");
+#endif
+
 #ifdef USE_PARALLEL_LM
   ParallelLM parallelLM(correspondences, imageWidth, imageHeight, referenceImage);
   bool result = parallelLM.minimize(x,X[0],nbMaxIteration,statVerbose);

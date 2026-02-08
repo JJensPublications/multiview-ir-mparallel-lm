@@ -104,7 +104,7 @@ public:
 protected:
     double computeError(GpuOptimizationData& data, std::vector<Eigen::Matrix3d> homographies, double* d_overrideHomographies = nullptr);
 
-    void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi);
+    void computeJacobi(const Eigen::VectorXd &params, Eigen::MatrixXd &jacobi, double Xcurrent);
 #ifdef CUDA_LM_JACOBI
     void computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::MatrixXd &JtJ, Eigen::VectorXd &Jtr, bool paramsOnGPU = false);
 #endif
