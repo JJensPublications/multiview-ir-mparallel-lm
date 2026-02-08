@@ -42,7 +42,6 @@ struct GpuOptimizationData {
     double *d_perturbedParams = nullptr;
     double *d_baseHoms = nullptr;
     double *d_perturbedHoms = nullptr;
-    double *d_blockResults = nullptr;
     
     // Full Jacobian / Hessian buffers
     double *d_JacobianT = nullptr; // N_params * M_points (Transposed for coalescing)
@@ -65,7 +64,6 @@ struct GpuOptimizationData {
     static const int BATCH_SIZE = 32;
     double *d_perturbedParams_batch[BATCH_SIZE] = {nullptr};
     double *d_perturbedHoms_batch[BATCH_SIZE] = {nullptr};
-    double *d_blockResults_batch[BATCH_SIZE] = {nullptr};
     
     // General data, no upload to GPU mem
     int nbPoints = 0;

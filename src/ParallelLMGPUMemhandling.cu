@@ -50,9 +50,6 @@ void GpuOptimizationData::allocateJacobianBuffers(int nbImagesParam, int nbPoint
     // Allocate homography buffers
     cudaMalloc(&d_baseHoms, nbImagesParam * 9 * sizeof(double));
     cudaMalloc(&d_perturbedHoms, nbImagesParam * 9 * sizeof(double));
-    
-    // Allocate result buffer
-    cudaMalloc(&d_blockResults, pointBlocks * sizeof(double));
 
     // Allocate Full Jacobian / Hessian buffers
     // N = nbImagesParam * 4
@@ -84,11 +81,10 @@ void GpuOptimizationData::allocateJacobianBuffers(int nbImagesParam, int nbPoint
     }
 #endif
 
-    // Allocate batched buffers (4 parallel streams)
+    // Allocate batched buffers
     for(int i = 0; i < BATCH_SIZE; i++) {
         cudaMalloc(&d_perturbedParams_batch[i], nbImagesParam * 4 * sizeof(double));
         cudaMalloc(&d_perturbedHoms_batch[i], nbImagesParam * 9 * sizeof(double));
-        cudaMalloc(&d_blockResults_batch[i], pointBlocks * sizeof(double));
     }
 }
 #pragma endregion
@@ -105,7 +101,6 @@ GpuOptimizationData::~GpuOptimizationData() {
     if(d_perturbedParams) cudaFree(d_perturbedParams);
     if(d_baseHoms) cudaFree(d_baseHoms);
     if(d_perturbedHoms) cudaFree(d_perturbedHoms);
-    if(d_blockResults) cudaFree(d_blockResults);
     
     if(d_JacobianT) cudaFree(d_JacobianT);
     if(d_Residuals) cudaFree(d_Residuals);
@@ -124,7 +119,6 @@ GpuOptimizationData::~GpuOptimizationData() {
     for(int i = 0; i < BATCH_SIZE; i++) {
         if(d_perturbedParams_batch[i]) cudaFree(d_perturbedParams_batch[i]);
         if(d_perturbedHoms_batch[i]) cudaFree(d_perturbedHoms_batch[i]);
-        if(d_blockResults_batch[i]) cudaFree(d_blockResults_batch[i]);
     }
 }
 #pragma endregion
