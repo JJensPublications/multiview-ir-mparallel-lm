@@ -18,6 +18,8 @@
 #include "utils.h"
 #include "ParallelLM.h"
 
+#define SURF_LIMIT 125
+
 // Set to false for testing purposes. In case of bugs: Turn on.
 const bool verboseLM = false;
 
@@ -125,10 +127,10 @@ int main(int argc, char ** argv)
             std::cout << "Find Surf-Points ..." << std::endl;
             SurfGenerator surferboi;
             if (!roiParams.empty()) {
-                correspondences = surferboi.CreateSurfPoints(images, surferboi.computeROI(imageSize[0].first, imageSize[0].second, roiParams), 200);
+                correspondences = surferboi.CreateSurfPoints(images, surferboi.computeROI(imageSize[0].first, imageSize[0].second, roiParams), SURF_LIMIT);
             }
             else {
-                correspondences = surferboi.CreateSurfPoints(images);
+                correspondences = surferboi.CreateSurfPoints(images, cv::Rect(), SURF_LIMIT);
             }
         }
 
