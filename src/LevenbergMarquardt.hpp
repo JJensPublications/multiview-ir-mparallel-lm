@@ -40,6 +40,14 @@ protected :
   /// error function to minimize : should be "surcharged" in the daugther class
   virtual Eigen::VectorXd error(const Eigen::VectorXd &x) const = 0;
 
+#ifdef FULL_CPU_JACOBIAN
+  virtual Eigen::VectorXd computeResiduals(const Eigen::VectorXd &x) const = 0;
+
+  ///////////////////////////////////////////////////////////////////////
+  /// This function computes the jacobian of the residuals.
+  void computeResidualJacobian(const Eigen::VectorXd &x, Eigen::MatrixXd &jacobian, const Eigen::VectorXd &residuals);
+#endif
+
   ///////////////////////////////////////////////////////////////////////
   /// This function computes the jacobian of 'a'.
   /// This function is not optimized (a lot of 0 are computed for nothing) but can be adapted to every partitioned data.

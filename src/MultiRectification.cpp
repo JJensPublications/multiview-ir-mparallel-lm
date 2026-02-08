@@ -209,6 +209,49 @@ Eigen::VectorXd MultiRectification::error(const Eigen::VectorXd &x) const
   return error;
 }
 
+#ifdef FULL_CPU_JACOBIAN
+Eigen::VectorXd MultiRectification::computeResiduals(const Eigen::VectorXd &x) const
+{
+  // compute the homographies from vector x
+  std::vector<Eigen::Matrix3d> H(nbImages);
+  getH(x,H);
+
+  unsigned int nbPoints = correspondences[0].rows();
+  Eigen::VectorXd residuals(nbPoints);
+  double lambda = 0.01;
+
+  for(unsigned int i=0; i<nbPoints; ++i){
+    // compute the average value of transformed y
+    double y_avg = 0.0;
+    double x_avg = 0.0;
+    for(unsigned int j=0; j<nbImages; j++){
+      Eigen::Vector3d tmp = correspondences[j].row(i).transpose();
+      Eigen::Vector3d pt = H[j] * tmp;
+      pt /= pt(2);
+      x_avg += pt(0);
+      y_avg += pt(1);
+    }
+ 
+    x_avg /= (double)nbImages;
+    y_avg /= (double)nbImages;
+
+    // error = sum of the y-difference with the y-average
+    double point_error = 0.0;
+    for(unsigned int j=0; j<nbImages; j++){
+      Eigen::Vector3d tmp = correspondences[j].row(i).transpose();
+      Eigen::Vector3d pt = H[j] * tmp;
+      pt /= pt(2);
+      double dx = x_avg - pt(0);
+      double dy = y_avg - pt(1);
+      point_error += lambda * dx * dx + dy * dy;
+    }
+    residuals[i] = std::sqrt(point_error);
+  }
+
+  return residuals;
+}
+#endif
+
 
 ///////////////////////////////////////////////////////////////////////
 int MultiRectification::minimize(std::vector<Eigen::Matrix3d> &H, std::vector<Eigen::Matrix<double,3,4>> &P, const unsigned int nbMaxIteration, const bool statVerbose)

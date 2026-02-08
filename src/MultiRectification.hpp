@@ -1,7 +1,7 @@
 #ifndef MultiRectification_h
 #define MultiRectification_h
 
-#define USE_PARALLEL_LM
+//#define USE_PARALLEL_LM
 
 #include <vector>
 
@@ -63,6 +63,10 @@ protected :
   ///////////////////////////////////////////////////////////////////////
   /// error function to minimize : should be "surcharged" in the daugther class
   Eigen::VectorXd error(const Eigen::VectorXd &x) const;
+
+#ifdef FULL_CPU_JACOBIAN
+  Eigen::VectorXd computeResiduals(const Eigen::VectorXd &x) const override;
+#endif
 
   ///////////////////////////////////////////////////////////////////////
   void readData(const Eigen::VectorXd &x,

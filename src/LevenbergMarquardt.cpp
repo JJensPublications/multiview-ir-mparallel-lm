@@ -25,10 +25,21 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
   double newError = 0.0;
 
   // Jacobian matrix for 'a'
-  Eigen::MatrixXd J(X.size(),a.size());
+  Eigen::MatrixXd J;
 
+#ifdef FULL_CPU_JACOBIAN
+  // If FULL_CPU_JACOBIAN is defined we need to properly size the Jacobian and compute it using residuals
+  // But first let's handle the initialization
+  Eigen::VectorXd currentResiduals = computeResiduals(a);
+  J.resize(currentResiduals.size(), a.size());
+  
+  // Custom Jacobian computation for residuals
+  computeResidualJacobian(a, J, currentResiduals);
+#else
+  J.resize(X.size(),a.size());
   // compute the jacobian
   levenbergMarquardtJacobian_A(a,J, oldError);
+#endif
 
   // lambda parameter : decides if LM is a Gauss-Newton method or a gradient descent method.
   // lambda = 1.0e-3 x average of diag(N=J^T.J)  is a typical starting value.
@@ -47,11 +58,28 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
       log_msg("Iter: {}/{}", iter, nbMaxIteration);
       if (iter != 0) log_msg("NewError: {:.6g}", newError);
     }
+    
     // compute the jacobian
-    levenbergMarquardtJacobian_A(a,J, oldError);
+    Eigen::VectorXd epsilon;
+    Eigen::VectorXd solverRHS;
 
-    // error vector
-    Eigen::VectorXd epsilon(X-oldError);
+    #ifdef FULL_CPU_JACOBIAN
+      // Recompute base residuals for accurate jacobian as 'a' has changed
+      currentResiduals = computeResiduals(a); 
+      computeResidualJacobian(a, J, currentResiduals);
+      
+      // For the RHS of normal equations: J^T * (Target - Current)
+      // Target residuals are 0.
+      solverRHS = -currentResiduals;
+      
+      // For checking improvement, we use the scalar error
+      epsilon = X - oldError;
+    #else
+      levenbergMarquardtJacobian_A(a,J, oldError);
+      // error vector
+      epsilon = X-oldError;
+      solverRHS = epsilon;
+    #endif
 
     // iteration to update lambda if not adapted
     unsigned int counter = 0;
@@ -59,19 +87,18 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
 
     do{
       // find delta
-      Eigen::VectorXd delta_a(a.size());
-
       Eigen::MatrixXd Id(J.transpose()*J);
       Id.setIdentity();
-      delta_a = (J.transpose()*J + lambda*Id).llt().solve(J.transpose()*epsilon);
+      Eigen::VectorXd delta_a = (J.transpose()*J + lambda*Id).llt().solve(J.transpose()*solverRHS);
       // update parameters
       Eigen::VectorXd a2(a + delta_a);
 
       // compute new error vector
       Eigen::VectorXd newErrorVec = error(a2);
+      
+      // compare error
       Eigen::VectorXd epsilon2(X-newErrorVec);
 
-      // compare error
       if(levenbergMarquardtCheckImprovement(epsilon, epsilon2) == true) // if better
       {
         lambda /= 10.0;
@@ -133,6 +160,24 @@ void LevenbergMarquardt::levenbergMarquardtJacobian_A(const Eigen::VectorXd &a, 
     jacobian_A.col(j) = Xtmp;
   }
 }
+
+#ifdef FULL_CPU_JACOBIAN
+void LevenbergMarquardt::computeResidualJacobian(const Eigen::VectorXd &a, Eigen::MatrixXd &jacobian, const Eigen::VectorXd &currentResiduals)
+{
+  // statistic
+  ++statisticNbJacobianComputations;
+
+  Eigen::VectorXd aTmp(a);
+  for(unsigned int j=0; j<a.size(); ++j)
+  {
+    double delta = std::max(std::min(std::fabs(a[j])*1.0e-4,1.0e-6),1.0e-13); // cf multiple view geometry, 2nd ed., page 602
+    aTmp = a;
+    aTmp[j] += delta;
+    Eigen::VectorXd resTmp = computeResiduals(aTmp);
+    jacobian.col(j) = (resTmp - currentResiduals) / delta;
+  }
+}
+#endif
 
 
 ///////////////////////////////////////////////////////////////////////
