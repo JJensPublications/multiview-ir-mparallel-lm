@@ -111,7 +111,6 @@ protected:
     
     void computeHomographies(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H) const;
 #ifdef CUDA_LM_HOMOGRAPHIES
-    void computeHomographiesGPU(const Eigen::VectorXd &x, std::vector<Eigen::Matrix3d> &H);
     void computeHomographiesGPUDevice(double* d_params, double* d_homographies);
 #endif
 
