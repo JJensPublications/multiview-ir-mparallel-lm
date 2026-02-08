@@ -632,8 +632,20 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
 #endif
     double initialError = oldError - goal;
 
-    Eigen::MatrixXd jacobi(1,params.size());
+    Eigen::MatrixXd jacobi;
+#ifdef FULL_CPU_JACOBIAN
+    // Pre-calculate to resize Jacobian properly
+    // We assume params are initialized enough to compute
+    // Note: This relies on computeResidualJacobian handling resizing if we just pass an empty one, 
+    // OR we size it here. Let's size it here.
+    // However, we need 'homographies' which were computed above.
+    Eigen::VectorXd initialResiduals = computeResiduals(homographies);
+    jacobi.resize(initialResiduals.size(), params.size());
+    computeResidualJacobian(params, jacobi, initialResiduals);
+#else
+    jacobi.resize(1, params.size());
     computeJacobi(params, jacobi, oldError);
+#endif
 
     Eigen::MatrixXd N(jacobi.transpose()*jacobi);
     double average = 0.0;
@@ -652,10 +664,35 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
         }
 
         // Error (and jacobi if needed)
-        if (iter > 0) {
-            computeJacobi(params, jacobi, oldError);
-        }
+        // Note: computeResidualJacobian recomputes residuals internally if needed or we pass them?
+        // My implementation of computeResidualJacobian consumes 'currentResiduals'.
+        // So we need to compute them first.
+        
+        Eigen::VectorXd solverRHS;
         double epsilon = goal - oldError;
+        
+        if (iter > 0) {
+#ifdef FULL_CPU_JACOBIAN
+            std::vector<Eigen::Matrix3d> curHoms(nbImages);
+            computeHomographies(params, curHoms);
+            Eigen::VectorXd curRes = computeResiduals(curHoms);
+            computeResidualJacobian(params, jacobi, curRes);
+#else
+            computeJacobi(params, jacobi, oldError);
+#endif
+        }
+
+#ifdef FULL_CPU_JACOBIAN
+         // Re-get residuals for RHS if iter==0 or just computed
+         // Optimization: We just computed them inside the iter > 0 block or init. 
+         // But capturing them cleanly:
+         std::vector<Eigen::Matrix3d> curHoms(nbImages);
+         computeHomographies(params, curHoms);
+         Eigen::VectorXd curRes = computeResiduals(curHoms);
+         solverRHS = -curRes; 
+#else
+         solverRHS = jacobi.transpose() * epsilon;
+#endif
 
         // iteration to update lambda if not adapted
         unsigned int counter = 0;
@@ -665,7 +702,12 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             Eigen::VectorXd delta(params.size());
             Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
             Id.setIdentity();
-            delta = (jacobi.transpose()*jacobi + lambda*Id).llt().solve(jacobi.transpose()*epsilon);
+            
+#ifdef FULL_CPU_JACOBIAN
+            delta = (jacobi.transpose()*jacobi + lambda*Id).llt().solve(jacobi.transpose()*solverRHS);
+#else
+            delta = (jacobi.transpose()*jacobi + lambda*Id).llt().solve(solverRHS);
+#endif
 
             // update parameters
             Eigen::VectorXd newParams(params + delta);
@@ -771,6 +813,53 @@ double ParallelLM::computeError(GpuOptimizationData& data, std::vector<Eigen::Ma
 
     return totalError;
 }
+
+#ifdef FULL_CPU_JACOBIAN
+Eigen::VectorXd ParallelLM::computeResiduals(const std::vector<Eigen::Matrix3d> &homographies)
+{
+    // 1. Upload Homographies
+    if(!homographies.empty()) {
+        if(!gpuData.d_homographies) {
+            GPU_ERRCHK(cudaMalloc(&gpuData.d_homographies, gpuData.nbImages * 9 * sizeof(double)));
+        }
+        std::vector<double> h_homs;
+        h_homs.reserve(homographies.size() * 9);
+        for(const auto& H : homographies) {
+            Eigen::Matrix3d H_col = H.transpose();
+            for(int i=0; i<9; ++i) h_homs.push_back(H_col.data()[i]);
+        }
+        GPU_ERRCHK(cudaMemcpy(gpuData.d_homographies, h_homs.data(), h_homs.size() * sizeof(double), cudaMemcpyHostToDevice));
+    }
+    
+    // 2. Allocate Residuals buffer if needed
+    if(!gpuData.d_Residuals) {
+        GPU_ERRCHK(cudaMalloc(&gpuData.d_Residuals, gpuData.nbPoints * sizeof(double)));
+    }
+    
+    // 3. Launch Kernel
+    int threadsPerBlock = 256;
+    int blocks = (gpuData.nbPoints + threadsPerBlock - 1) / threadsPerBlock;
+    size_t sharedMemSize = gpuData.nbImages * 9 * sizeof(double);
+    double lambda = 0.01;
+    
+    computeResidualsKernel<<<blocks, threadsPerBlock, sharedMemSize>>>(
+        gpuData.d_pointsX,
+        gpuData.d_pointsY,
+        gpuData.d_homographies,
+        gpuData.d_Residuals,
+        gpuData.nbImages,
+        gpuData.nbPoints,
+        lambda
+    );
+    GPU_ERRCHK(cudaPeekAtLastError());
+    
+    // 4. Download
+    Eigen::VectorXd residuals(gpuData.nbPoints);
+    GPU_ERRCHK(cudaMemcpy(residuals.data(), gpuData.d_Residuals, gpuData.nbPoints * sizeof(double), cudaMemcpyDeviceToHost));
+    
+    return residuals;
+}
+#endif
 #pragma endregion
 
 #ifdef CUDA_LM_JACOBI
