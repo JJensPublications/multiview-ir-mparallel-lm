@@ -270,11 +270,11 @@ void computeHomographiesKernel(
     if(imageId >= nbImages) return;
     
     // Extract parameters for this image
-    // params layout: [Rx0, Ry0, Rz0, alpha0, Rx1, Ry1, Rz1, alpha1, ...]
-    double Rx = params[imageId * 4 + 0];
-    double Ry = params[imageId * 4 + 1];
-    double Rz = params[imageId * 4 + 2];
-    double alpha = params[imageId * 4 + 3];
+    // params layout: [Rx0..RxN, Ry0..RyN, Rz0..RzN, alpha0..alphaN]
+    double Rx = params[imageId];
+    double Ry = params[imageId + nbImages];
+    double Rz = params[imageId + 2 * nbImages];
+    double alpha = params[imageId + 3 * nbImages];
     
     double imgWidth = imageWidths[imageId];
     double imgHeight = imageHeights[imageId];

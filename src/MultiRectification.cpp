@@ -58,12 +58,11 @@ void MultiRectification::readData(const Eigen::VectorXd &x,
                                   std::vector<double> &Rz,
                                   std::vector<double> &alpha) const
 {
-  unsigned int index = 0;
   for(unsigned int i=0; i<nbImages; ++i){
-    Rx[i]    = x[index++];
-    Ry[i]    = x[index++];
-    Rz[i]    = x[index++];
-    alpha[i] = x[index++];    
+    Rx[i]    = x[i];
+    Ry[i]    = x[i + nbImages];
+    Rz[i]    = x[i + 2*nbImages];
+    alpha[i] = x[i + 3*nbImages];    
   }
 }
 
