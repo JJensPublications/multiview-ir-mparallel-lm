@@ -353,7 +353,7 @@ __global__
 void computeJacobianColumnKernel(
     const double* __restrict__ pointsX,
     const double* __restrict__ pointsY,
-    const double* __restrict__ baseHomographies,
+    const double* __restrict__ residuals,
     const double* __restrict__ perturbedHomographies,
     const double* __restrict__ params, // Added to compute delta on GPU
     double* __restrict__ jacobianT, // N_params * nbPoints
@@ -363,12 +363,10 @@ void computeJacobianColumnKernel(
     double lambda)
 {
     extern __shared__ double s_data[];
-    double* s_baseHoms = s_data;
-    double* s_perturbedHoms = s_data + nbImages * 9;
+    double* s_perturbedHoms = s_data;
     
     // Cooperative loading of homographies
     for(int t = threadIdx.x; t < nbImages * 9; t += blockDim.x) {
-        s_baseHoms[t] = baseHomographies[t];
         s_perturbedHoms[t] = perturbedHomographies[t];
     }
     __syncthreads();
@@ -377,10 +375,9 @@ void computeJacobianColumnKernel(
     if(pointIdx >= nbPoints) return;
 
     // Compute derivative of residual = sqrt(Err)
-    double baseErr = computePointSqError(pointsX, pointsY, s_baseHoms, nbImages, pointIdx, lambda);
+    double r_base = residuals[pointIdx];
     double pertErr = computePointSqError(pointsX, pointsY, s_perturbedHoms, nbImages, pointIdx, lambda);
     
-    double r_base = sqrt(max(1e-20, baseErr));
     double r_pert = sqrt(max(1e-20, pertErr));
     
     double val = params[paramIdx];
@@ -895,7 +892,7 @@ void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::
 
     int homThreads = 128;
     int homBlocks = (nbImages + homThreads - 1) / homThreads;
-    size_t jacSharedMem = nbImages * 18 * sizeof(double);
+    size_t jacSharedMem = nbImages * 9 * sizeof(double);
 
     for(unsigned int batchStart = 0; batchStart < params.size(); batchStart += gpuData.BATCH_SIZE)
     {
@@ -921,7 +918,7 @@ void ParallelLM::computeJtJAndGradientGPU(const Eigen::VectorXd &params, Eigen::
             // Compute Jacobian Column (Row in Memory)
             computeJacobianColumnKernel<<<blocks, pointThreadsPerBlock, jacSharedMem, streams[b]>>>(
                 gpuData.d_pointsX, gpuData.d_pointsY,
-                gpuData.d_baseHoms, gpuData.d_perturbedHoms_batch[b],
+                gpuData.d_Residuals, gpuData.d_perturbedHoms_batch[b],
                 gpuData.d_params,
                 gpuData.d_JacobianT,
                 nbImages, gpuData.nbPoints, paramIdx, lambda
