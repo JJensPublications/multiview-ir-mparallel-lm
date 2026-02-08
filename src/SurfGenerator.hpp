@@ -14,7 +14,7 @@
 
 class SurfGenerator {
 public:
-    std::vector<Eigen::MatrixXd> CreateSurfPoints(std::vector<cv::Mat> images, cv::Rect roi = cv::Rect());
+    std::vector<Eigen::MatrixXd> CreateSurfPoints(std::vector<cv::Mat> images, cv::Rect roi = cv::Rect(), int maxPoints = -1);
 
     cv::Rect computeROI(int imgWidth, int imgHeight, const std::vector<int>& roiParams);
 };

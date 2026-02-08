@@ -274,9 +274,13 @@ int MultiRectification::minimize(std::vector<Eigen::Matrix3d> &H, std::vector<Ei
 #endif
 
 #ifdef USE_PARALLEL_LM
+  log_msg("Using Parallel LM");
   ParallelLM parallelLM(correspondences, imageWidth, imageHeight, referenceImage);
+  minimizeTimer.Reset();
   bool result = parallelLM.minimize(x,X[0],nbMaxIteration,statVerbose);
 #else
+  log_msg("Using Sequential LM");
+  minimizeTimer.Reset();
   bool result = LevenbergMarquardt::minimize(x,X,nbMaxIteration,statVerbose);
 #endif
   log_msg("{}", minimizeTimer.ToString("Minimization"));

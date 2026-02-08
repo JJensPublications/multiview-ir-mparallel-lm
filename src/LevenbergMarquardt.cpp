@@ -53,7 +53,7 @@ int LevenbergMarquardt::minimize(Eigen::VectorXd &a, const Eigen::VectorXd &X, c
   // start the iterative process
   for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
   {
-    if (iter % 1000 == 0)
+    if (iter % 500 == 0)
     {
       log_msg("Iter: {}/{}", iter, nbMaxIteration);
       if (iter != 0) log_msg("NewError: {:.6g}", newError);

@@ -6,6 +6,7 @@
 #include <set>
 #include <iostream>
 #include <Eigen/Dense>
+#include "utils.h"
 
 #include "opencv2/core.hpp"
 #include "opencv2/features2d.hpp"
@@ -13,14 +14,14 @@
 #include "opencv2/calib3d.hpp"
 #include <opencv2/imgproc.hpp>
 
-std::vector<Eigen::MatrixXd> SurfGenerator::CreateSurfPoints(std::vector<cv::Mat> images, cv::Rect roi) {
+std::vector<Eigen::MatrixXd> SurfGenerator::CreateSurfPoints(std::vector<cv::Mat> images, cv::Rect roi, int maxPoints) {
     std::vector<Eigen::MatrixXd> result;
     int numImages = static_cast<int>(images.size());
     if (numImages < 2) return result;
 
     // --- SURF parameters similar to MATLAB defaults ---
-    int minHessian = 400;       // lower threshold to detect more features
-    int nOctaves = 3;           // same as MATLAB default
+    int minHessian = 50;       // lower threshold to detect more features
+    int nOctaves = 15;           // same as MATLAB default
     int nOctaveLayers = 4;
     bool extended = false;      // 64-dim descriptors like MATLAB
     bool upright = false;
@@ -64,11 +65,16 @@ std::vector<Eigen::MatrixXd> SurfGenerator::CreateSurfPoints(std::vector<cv::Mat
     std::vector<int> commonIdx(keypoints[refIdx].size());
     std::iota(commonIdx.begin(), commonIdx.end(), 0);
 
+    // Track total distance for each reference keypoint to find "best" matches
+    std::vector<float> totalDistances(keypoints[refIdx].size(), 0.0f);
+
     // Store mapping reference index -> index in other images
     std::vector<std::map<int, int>> matchMaps(numImages);
     for (int idx : commonIdx) {
         matchMaps[refIdx][idx] = idx;
     }
+
+    log_msg("Now find matches");
 
     // --- Iteratively refine matches across all images ---
     for (int i = 0; i < numImages; ++i) {
@@ -81,7 +87,7 @@ std::vector<Eigen::MatrixXd> SurfGenerator::CreateSurfPoints(std::vector<cv::Mat
         // Lowe's ratio test
         std::vector<cv::DMatch> goodMatches;
         for (auto &m : knnMatches) {
-            if (m.size() == 2 && m[0].distance < 0.7f * m[1].distance) {
+            if (m.size() == 2 && m[0].distance < 0.85f * m[1].distance) {
                 goodMatches.push_back(m[0]);
             }
         }
@@ -116,12 +122,13 @@ std::vector<Eigen::MatrixXd> SurfGenerator::CreateSurfPoints(std::vector<cv::Mat
 
         // RANSAC to remove outliers (affine)
         std::vector<unsigned char> inlierMask;
-        cv::Mat affine = cv::estimateAffine2D(ptsRef, ptsOther, inlierMask, cv::RANSAC, 6.0); // threshold relaxed
+        cv::Mat affine = cv::estimateAffine2D(ptsRef, ptsOther, inlierMask, cv::RANSAC, 50.0); // threshold relaxed
 
         std::map<int, int> currentMap;
         for (size_t j = 0; j < goodMatches.size(); ++j) {
             if (inlierMask[j]) {
                 currentMap[goodMatches[j].queryIdx] = goodMatches[j].trainIdx;
+                totalDistances[goodMatches[j].queryIdx] += goodMatches[j].distance;
             }
         }
 
@@ -137,6 +144,15 @@ std::vector<Eigen::MatrixXd> SurfGenerator::CreateSurfPoints(std::vector<cv::Mat
         matchMaps[i] = std::move(currentMap);
 
         if (commonIdx.empty()) break;
+    }
+
+    // Sort by total distance and keep only the best matches if limit is set
+    if (maxPoints > 0 && commonIdx.size() > static_cast<size_t>(maxPoints)) {
+        std::sort(commonIdx.begin(), commonIdx.end(), [&](int a, int b) {
+            return totalDistances[a] < totalDistances[b];
+        });
+        commonIdx.resize(maxPoints);
+        std::cout << "Limited to " << maxPoints << " best correspondences." << std::endl;
     }
 
     // --- Final re-check pass for consistency like MATLAB ---

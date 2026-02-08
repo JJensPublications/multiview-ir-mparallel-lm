@@ -125,7 +125,7 @@ int main(int argc, char ** argv)
             std::cout << "Find Surf-Points ..." << std::endl;
             SurfGenerator surferboi;
             if (!roiParams.empty()) {
-                correspondences = surferboi.CreateSurfPoints(images, surferboi.computeROI(imageSize[0].first, imageSize[0].second, roiParams));
+                correspondences = surferboi.CreateSurfPoints(images, surferboi.computeROI(imageSize[0].first, imageSize[0].second, roiParams), 200);
             }
             else {
                 correspondences = surferboi.CreateSurfPoints(images);
@@ -137,7 +137,7 @@ int main(int argc, char ** argv)
 
         // Save correspondences
         for(size_t i=0; i<correspondences.size(); ++i) {
-             save_point_correspondences(stringEnumerator(outputPath + "points_", i, 2, ".list"), correspondences[i]);
+             save_point_correspondences(stringEnumerator(outputPath + "points_", i, 3, ".list"), correspondences[i]);
         }
 
         // image rectification
@@ -197,7 +197,7 @@ int main(int argc, char ** argv)
 
     for (uint im = 0; im < images.size(); ++im) {
         cv::Mat cropped = images[im](commonRect).clone();
-        cv::imwrite(stringEnumerator(outputPath + "imageRes_", im, 2,".jpg"), cropped);
+        cv::imwrite(stringEnumerator(outputPath + "imageRes_", im, 3,".jpg"), cropped);
     }
 #endif
     log_msg("{}", totalTimer.ToString("Total processing time"));

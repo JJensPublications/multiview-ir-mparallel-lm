@@ -484,7 +484,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     
     for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
     {
-        if (iter % 1000 == 0)
+        if (iter % 500 == 0)
         {
             log_msg("Iter: {}/{}", iter, nbMaxIteration);
             if (iter != 0) log_msg("NewError: {:.6g}", newError);
@@ -654,7 +654,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
     log_msg("InitError: {:.6g}", oldError);
     for(unsigned int iter=0; iter<nbMaxIteration; ++iter)
     {
-        if (iter % 1000 == 0)
+        if (iter % 500 == 0)
         {
             log_msg("Iter: {}/{}", iter, nbMaxIteration);
             if (iter != 0) log_msg("NewError: {:.6g}", newError);
