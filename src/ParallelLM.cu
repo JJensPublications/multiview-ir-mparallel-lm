@@ -562,7 +562,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             Id.setIdentity();
             
             // Solve (H + lambda*I) * delta = -g
-            Eigen::VectorXd delta = (JtJ + lambda*Id).ldlt().solve(stepRHS);
+            Eigen::VectorXd delta = (JtJ + lambda*Id).llt().solve(stepRHS);
 
             // Update parameters
             Eigen::VectorXd newParams = params + delta;
@@ -665,7 +665,7 @@ int ParallelLM::minimize(Eigen::VectorXd &params, const double &goal, const unsi
             Eigen::VectorXd delta(params.size());
             Eigen::MatrixXd Id(jacobi.transpose()*jacobi);
             Id.setIdentity();
-            delta = (jacobi.transpose()*jacobi + lambda*Id).ldlt().solve(jacobi.transpose()*epsilon);
+            delta = (jacobi.transpose()*jacobi + lambda*Id).llt().solve(jacobi.transpose()*epsilon);
 
             // update parameters
             Eigen::VectorXd newParams(params + delta);
