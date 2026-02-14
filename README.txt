@@ -1,7 +1,8 @@
 # Code
 This code performs image rectification for 2 or more aligned cameras.  
-It is based on Vincent Nozick's work (see Reference) but modified to not only rectify vertically but also horizontally.  
-The goal for this repository is, to add CUDA support to the Levenberg-Marquardt implementation as well as improve performance under Windows.
+It is based on Vincent Nozick's work (see Reference) but modified to not only rectify vertically but also horizontally as to align onto an object plane.  
+The goal for this repository is, to add CUDA support to the Levenberg-Marquardt implementation.  
+We achieved this by moving every piece of LM-Logic onto the GPU except for the high level control structure.  
 
 # Reference
 @Article{nozick_AT_2013,
@@ -18,13 +19,23 @@ The goal for this repository is, to add CUDA support to the Levenberg-Marquardt 
 
 
 # Dependencies
-To run this program, you will need:
+This code was tested on windows. There should technically be no reason why it should not work on Linux given all dependencies but you might run into issues  
+To run (and compile) this program, you will need:
 * cmake
-* OpenCV 3.0+ (with contrib modules and nonfree)
-* Eigen 3.0+
-* Soon: CUDA
-make sure to install them before to try the code.  
+* OpenCV 3.0+ (with contrib modules and nonfree modules enabled, see below)
+* Eigen 3.0+ (see below)
+* CUDA
+make sure to install.
 You might also need to update CMakeLists.txt with the paths for eigen and opencv
 
 # Instructions
-Will follow
+## Installing dependencies (required)
+
+
+## Downloading the dataset (optional)
+
+
+## Compiling (required)
+
+
+## Usage
