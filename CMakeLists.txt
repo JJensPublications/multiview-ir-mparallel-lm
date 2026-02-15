@@ -6,10 +6,11 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
 
 # options
-option(FULL_CPU_JACOBIAN "Enable full Jacobian computation on CPU" OFF)
+option(FULL_CPU_JACOBIAN "Enable full Jacobian computation on CPU" ON)
 option(USE_OPENMP "Enable OpenMP for CPU parallelism" OFF)
 
 if(FULL_CPU_JACOBIAN)
+    message(STATUS "Full CPU Jacobian computation enabled")
     add_compile_definitions(FULL_CPU_JACOBIAN)
 endif()
 
