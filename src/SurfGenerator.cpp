@@ -19,11 +19,10 @@ std::vector<Eigen::MatrixXd> SurfGenerator::CreateSurfPoints(std::vector<cv::Mat
     int numImages = static_cast<int>(images.size());
     if (numImages < 2) return result;
 
-    // --- SURF parameters similar to MATLAB defaults ---
     int minHessian = 50;       // lower threshold to detect more features
-    int nOctaves = 15;           // same as MATLAB default
+    int nOctaves = 15;
     int nOctaveLayers = 4;
-    bool extended = false;      // 64-dim descriptors like MATLAB
+    bool extended = false;
     bool upright = false;
 
     cv::Ptr<cv::xfeatures2d::SURF> detector = cv::xfeatures2d::SURF::create(
